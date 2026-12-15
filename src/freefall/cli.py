@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .config import Config, load_config, split_spec
+from .config import Config, apply_gemini_fallback, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -42,7 +42,12 @@ def _config_from_args(args) -> Config:
     cfg = load_config(getattr(args, "config", None), overrides)
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
+    if getattr(args, "include_app", None):
+        cfg.include_apps = list(cfg.include_apps) + list(args.include_app)
+    if getattr(args, "no_default_excludes", False):
+        cfg.default_excludes = False
     _apply_key_envs(cfg, getattr(args, "key_env", None))
+    apply_gemini_fallback(cfg)  # again: --key-env may have named the Gemini key
     return cfg
 
 
@@ -185,7 +190,9 @@ def doctor_notes(cfg: Config) -> list[str]:
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
-                     "That works; set OPENAI_API_KEY for a smarter one.")
+                     "That works; set GEMINI_API_KEY (or OPENAI_API_KEY) for a smarter one.")
+    for d in cfg.gemini_defaults:
+        notes.append(f"Gemini-only default: {d}.")
     return notes
 
 
@@ -222,6 +229,36 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def gemini_report(cfg: Config) -> list[str]:
+    """Which roles a Gemini key alone covers, for `doctor`."""
+    src = cfg.api_key_source("gemini")
+    if not src:
+        return ["no Gemini key: set GEMINI_API_KEY (or GOOGLE_API_KEY) to run on Gemini alone; see docs/gemini-only.md"]
+    others = [v for v in ("openai", "anthropic", "openrouter") if cfg.api_key(v)]
+    head = (f"GEMINI_API_KEY found in ${src}; " + ("it is the only model key, so Gemini is the default"
+            if not others else f"other keys present too ({', '.join(others)}), defaults unchanged where those apply"))
+    rows = [head]
+    for role, spec, vendors in (("planner", cfg.provider, ("gemini", "google")),
+                                ("decider (danger + completion)", cfg.decider, ("gemini", "google")),
+                                ("speech-to-text", cfg.stt, ("gemini", "google")),
+                                ("live voice", cfg.live_provider, ("gemini-live",))):
+        vendor, _ = split_spec(spec)
+        on_gemini = vendor in vendors or (vendor == "structured" and split_spec(split_spec(spec)[1])[0] in vendors)
+        ready = "ok" if _vendor_has_key(cfg, spec) else "MISSING KEY"
+        rows.append(f"  {role:<30} {spec:<42} {'Gemini' if on_gemini else 'other vendor'}, {ready}")
+    return rows
+
+
+def exclusion_summary(cfg: Config) -> str:
+    from . import excludes
+
+    apps = cfg.excluded_apps()
+    shown = ", ".join(apps[:6]) + (f", ... (+{len(apps) - 6} more)" if len(apps) > 6 else "")
+    state = "on" if cfg.default_excludes else "OFF (--no-default-excludes)"
+    return (f"Capture exclusions (password managers, wallets, banking): defaults {state}, {len(apps)} entries\n"
+            f"  {shown or 'none'}\n  edit: {excludes.file_path()}   per run: --exclude-app / --include-app")
+
+
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
@@ -249,6 +286,10 @@ def cmd_doctor(args) -> int:
     local = asyncio.run(_local_servers(cfg))
     for vendor, status in local:
         print(f"  {vendor:<18} {status}")
+    print("\nGemini-only check:")
+    for row in gemini_report(cfg):
+        print(f"  {row}" if not row.startswith("  ") else row)
+    print("\n" + exclusion_summary(cfg))
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
     brain_up = _port_open("127.0.0.1", 8765)
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else
@@ -312,7 +353,7 @@ async def _run_async(args, cfg: Config) -> int:
 
     try:
         display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend = make_backend(args.capture_backend, cfg.excluded_apps())
     except Exception as exc:
         out(f"capture unavailable: {exc}")
         tele.close()
@@ -513,7 +554,7 @@ def cmd_bench(args) -> int:
 
     cfg = _config_from_args(args)
     display = pick_display(cfg.display)
-    backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+    backend = make_backend(args.capture_backend, cfg.excluded_apps())
     grabs, encs, sizes = [], [], []
     for _ in range(args.n):
         t0 = time.perf_counter()
@@ -544,7 +585,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--key-env", action="append", metavar="VENDOR=ENV",
                         help="read VENDOR's key from env var ENV (e.g. anthropic=MY_CLAUDE_KEY)")
         sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
-        sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture")
+        sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID_OR_NAME",
+                        help="also hide this app from capture (repeatable; globs like com.foo.* work)")
+        sp.add_argument("--include-app", action="append", metavar="BUNDLE_ID_OR_NAME",
+                        help="stop hiding this app (removes it from the default exclusion list for this run)")
+        sp.add_argument("--no-default-excludes", action="store_true",
+                        help="do not hide password managers, wallets and banking apps by default")
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
     r = sub.add_parser("run", help="run the agent loop")
@@ -613,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
-    notes = []
+    notes = [f"Gemini-only default: {d}" for d in cfg.gemini_defaults]
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"

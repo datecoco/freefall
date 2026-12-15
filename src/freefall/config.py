@@ -67,7 +67,11 @@ class Config:
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
+    # Extra apps to hide from capture, on top of excluded_apps.json (see
+    # excludes.py). Entries are bundle ids or app names, `*` allowed.
     exclude_bundle_ids: list[str] = field(default_factory=list)
+    default_excludes: bool = True  # False: ignore the built-in password/wallet/bank list
+    include_apps: list[str] = field(default_factory=list)  # remove these from the list for this run
 
     # brain
     max_turns: int = 6
@@ -106,6 +110,9 @@ class Config:
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
+    # which parts switched to Gemini because it is the only key (doctor prints this)
+    gemini_defaults: list[str] = field(default_factory=list)
+
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
@@ -128,6 +135,14 @@ class Config:
             if os.environ.get(name):
                 return name
         return None
+
+    def excluded_apps(self) -> list[str]:
+        """Every app hidden from capture in this run (file + extras - removals)."""
+        from . import excludes
+
+        return excludes.effective(
+            extra=self.exclude_bundle_ids, remove=self.include_apps, use_defaults=self.default_excludes
+        )
 
     def base_url(self, vendor: str) -> str:
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
@@ -185,7 +200,36 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))
     if overrides:
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+    from . import excludes
+
+    excludes.ensure_file()  # first run: write the editable default list
+    apply_gemini_fallback(cfg)
     return cfg
+
+
+GEMINI_PROVIDER = "gemini:gemini-3.1-flash-lite"
+
+
+def apply_gemini_fallback(cfg: Config) -> list[str]:
+    """Gemini-only setups: when the built-in default for the planner, the
+    decider or speech-to-text needs a key you do not have but GEMINI_API_KEY
+    (or GOOGLE_API_KEY) is set, use Gemini for that part. Anything you chose
+    yourself (config file, env, CLI) is left alone. Returns plain-word notes."""
+    if cfg.api_key("gemini") is None:
+        return []
+    base = Config()
+    notes = []
+    if cfg.provider == base.provider and cfg.api_key("openrouter") is None:
+        cfg.provider = GEMINI_PROVIDER
+        notes.append(f"planner -> {GEMINI_PROVIDER} (only a Gemini key found)")
+    if cfg.decider == base.decider and cfg.api_key("openai") is None:
+        cfg.decider = GEMINI_PROVIDER
+        notes.append(f"decider -> {GEMINI_PROVIDER} (danger and completion checks)")
+    if cfg.stt == base.stt and cfg.api_key("openai") is None:
+        cfg.stt = GEMINI_PROVIDER
+        notes.append(f"speech-to-text -> {GEMINI_PROVIDER}")
+    cfg.gemini_defaults = list(dict.fromkeys([*cfg.gemini_defaults, *notes]))
+    return notes
 
 
 def split_spec(spec: str) -> tuple[str, str]:

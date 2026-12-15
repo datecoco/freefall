@@ -12,6 +12,7 @@ import time
 
 from PIL import Image
 
+from ..excludes import is_excluded
 from ..types import DisplayGeometry
 from .gate import downscale, fit_size
 
@@ -52,7 +53,7 @@ class SCKBackend:
     def __init__(self, exclude_bundle_ids: list[str] | None = None, shows_cursor: bool = True):
         import ScreenCaptureKit  # noqa: F401  (import check)
 
-        self.exclude = set(exclude_bundle_ids or [])
+        self.exclude = list(exclude_bundle_ids or [])  # globs on bundle id or app name (excludes.py)
         self.shows_cursor = shows_cursor
         self._filter = None
         self._filter_display: int | None = None
@@ -74,13 +75,18 @@ class SCKBackend:
         import ScreenCaptureKit as SCK
 
         now = time.monotonic()
-        if self._filter is not None and self._filter_display == display.display_id and now - self._filter_at < 5.0:
+        # Short cache: an excluded app that launches must not stay visible for long.
+        if self._filter is not None and self._filter_display == display.display_id and now - self._filter_at < 1.0:
             return self._filter
         content = self._content()
         sc_display = next((d for d in content.displays() if int(d.displayID()) == display.display_id), None)
         if sc_display is None:
             raise CaptureError(f"display {display.display_id} not shareable")
-        apps = [a for a in content.applications() if a.bundleIdentifier() in self.exclude]
+        apps = [
+            a
+            for a in content.applications()
+            if is_excluded(self.exclude, str(a.bundleIdentifier() or ""), str(a.applicationName() or ""))
+        ]
         self._filter = SCK.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(
             sc_display, apps, []
         )
@@ -134,6 +140,13 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
         except Exception as exc:  # pyobjc missing or macOS < 14
             errors.append(f"sck: {exc}")
     if prefer in ("auto", "mss"):
+        # mss grabs the whole screen and cannot hide apps. Never fall back to it
+        # silently while an exclusion list is in force.
+        if exclude_bundle_ids and prefer == "auto":
+            errors.append("mss: cannot hide excluded apps (password managers etc.); use --capture-backend mss to accept that")
+            raise CaptureError("; ".join(errors))
+        if exclude_bundle_ids:
+            print("warning: the mss backend cannot hide excluded apps; everything on screen is captured", flush=True)
         try:
             return MSSBackend()
         except Exception as exc:

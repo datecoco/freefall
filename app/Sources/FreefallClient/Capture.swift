@@ -117,6 +117,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         if stopped { throw Self.stoppedError }  // stop() during the startup wait
+        // Password managers, wallets and banking apps are never captured
+        // (ExcludedApps: ~/Library/Application Support/Freefall/excluded_apps.json).
+        let excludedEntries = ExcludedApps.load()
+        if let app = targetApp, Self.isExcluded(app, entries: excludedEntries) {
+            throw NSError(domain: "Freefall", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "target app '\(options.targetApp ?? "")' is on the excluded-apps list (password managers, wallets, banking); not capturing it",
+            ])
+        }
         let plan = CaptureSource.choose(targetApp: options.targetApp, appCapturable: targetApp != nil)
         if plan == .refuse {
             throw NSError(domain: "Freefall", code: 2, userInfo: [
@@ -154,12 +162,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .display:
             // Whole display: only reachable without a target app.
             guard options.targetApp == nil else { throw Self.stoppedError }
-            if options.includeOwnWindows {
-                filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-            } else {
-                let own = content.applications.filter { $0.processID == me }
-                filter = SCContentFilter(display: scDisplay, excludingApplications: own, exceptingWindows: [])
-            }
+            let hidden = Self.hiddenApps(in: content, me: me, entries: excludedEntries, includeOwn: options.includeOwnWindows)
+            filter = SCContentFilter(display: scDisplay, excludingApplications: hidden, exceptingWindows: [])
+            exclusionDisplay = scDisplay
+            exclusionPIDs = Set(hidden.map(\.processID))
         case .refuse:
             throw Self.stoppedError  // handled above; never capture on refuse
         }
@@ -172,6 +178,36 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if stopped { stop() }  // stop() raced the asynchronous start
     }
 
+    static func isExcluded(_ app: SCRunningApplication, entries: [String]) -> Bool {
+        ExcludedApps.isExcluded(entries, bundleID: app.bundleIdentifier, name: app.applicationName)
+    }
+
+    /// Freefall itself (unless the model may see it) plus every excluded app.
+    static func hiddenApps(in content: SCShareableContent, me: pid_t, entries: [String], includeOwn: Bool) -> [SCRunningApplication] {
+        content.applications.filter { ($0.processID == me && !includeOwn) || isExcluded($0, entries: entries) }
+    }
+
+    /// A hidden app that launches after capture started must not show up:
+    /// look again at most once a second and swap the filter when the set changes.
+    func refreshExclusionsIfDue() {
+        guard let d = exclusionDisplay, let s = stream, !exclusionBusy, clock.now() - exclusionCheckAt >= 1 else { return }
+        exclusionCheckAt = clock.now()
+        exclusionBusy = true
+        let me = ProcessInfo.processInfo.processIdentifier
+        let entries = ExcludedApps.load()
+        Task { [weak self] in
+            defer { self?.queue.async { self?.exclusionBusy = false } }
+            guard let self,
+                  let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+            let hidden = Self.hiddenApps(in: content, me: me, entries: entries, includeOwn: self.options.includeOwnWindows)
+            let ids = Set(hidden.map(\.processID))
+            guard ids != self.exclusionPIDs, !self.stopped else { return }
+            let filter = SCContentFilter(display: d, excludingApplications: hidden, exceptingWindows: [])
+            try? await s.updateContentFilter(filter)
+            self.queue.async { self.exclusionPIDs = ids }
+        }
+    }
+
     static let stoppedError = NSError(domain: "Freefall", code: 3, userInfo: [NSLocalizedDescriptionKey: "capture stopped"])
 
     /// Set once by stop() (or when the bound process goes away); no frame is
@@ -182,6 +218,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.lock(); defer { stopLock.unlock() }
         return _stopped
     }
+
+    // Whole-display capture: which apps the filter hides right now, so the
+    // filter can be rebuilt when a hidden app launches (once a second).
+    var exclusionDisplay: SCDisplay?
+    var exclusionPIDs: Set<pid_t> = []
+    var exclusionCheckAt: Double = 0
+    var exclusionBusy = false
 
     var fullDisplay: DisplayGeometry
     var targetPID: pid_t?
@@ -306,6 +349,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sb.isValid, let pb = sb.imageBuffer else { return }
         refreshRegionIfDue()
+        refreshExclusionsIfDue()
         let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: (info?[.displayTime] as? NSNumber)?.uint64Value) else { return }

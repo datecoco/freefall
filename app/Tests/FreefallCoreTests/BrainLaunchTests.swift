@@ -70,3 +70,24 @@ import Testing
         #expect(BrainLaunch.explain(logTail: "", port: 1).contains("brain.log"))
     }
 }
+
+@Suite struct BrainTokenTests {
+    @Test func tokenFileLocation() {
+        let home = URL(fileURLWithPath: "/Users/me")
+        #expect(BrainToken.fileURL(port: 8765, env: [:], home: home).path
+            == "/Users/me/Library/Application Support/Freefall/run/brain-8765.token")
+        #expect(BrainToken.fileURL(port: 1, env: ["FREEFALL_STATE_DIR": "/tmp/s"], home: home).path == "/tmp/s/brain-1.token")
+        #expect(BrainToken.fileURL(port: 1, env: ["FREEFALL_TOKEN_FILE": "/tmp/t"], home: home).path == "/tmp/t")
+    }
+
+    @Test func onlyPrivateFilesOwnedByUsAreTrusted() {
+        #expect(BrainToken.acceptable(mode: 0o600, owner: 501, me: 501, isRegular: true))
+        #expect(!BrainToken.acceptable(mode: 0o644, owner: 501, me: 501, isRegular: true))
+        #expect(!BrainToken.acceptable(mode: 0o660, owner: 501, me: 501, isRegular: true))
+        #expect(!BrainToken.acceptable(mode: 0o600, owner: 0, me: 501, isRegular: true))
+        #expect(!BrainToken.acceptable(mode: 0o600, owner: 501, me: 501, isRegular: false))
+        #expect(BrainToken.parse("abc\n") == "abc")
+        #expect(BrainToken.parse(" \n") == nil)
+        #expect(BrainToken.header("abc") == "Bearer abc")
+    }
+}

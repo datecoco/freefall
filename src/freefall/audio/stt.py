@@ -2,6 +2,7 @@
 
   openai:<model>      OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
   groq:<model>        any OpenAI-compatible transcription endpoint via base_urls
+  gemini:<model>      Gemini generateContent with inline audio (GEMINI_API_KEY only)
   fake:<text>         returns fixed text (tests)
 """
 from __future__ import annotations
@@ -58,6 +59,42 @@ class OpenAITranscription:
         return (resp.json().get("text") or "").strip()
 
 
+class GeminiTranscription:
+    """Speech to text with the Gemini key alone (generativelanguage.googleapis.com)."""
+
+    def __init__(self, model: str, api_key: str | None, base_url: str):
+        self.model = (model or "gemini-3.1-flash-lite").removeprefix("models/")
+        self.name = f"gemini:{self.model}"
+        self._key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.last_ms = 0.0
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        import base64
+
+        from ..providers._http import post_json
+
+        if not self._key:
+            raise RuntimeError(f"no API key for STT {self.name}")
+        t0 = time.perf_counter()
+        body = {
+            "contents": [{"role": "user", "parts": [
+                {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(pcm_to_wav(pcm, rate)).decode()}},
+                {"text": "Transcribe this audio verbatim. Reply with only the transcript, no commentary."},
+            ]}],
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 400},
+        }
+        data = await post_json(
+            f"{self.base_url}/models/{self.model}:generateContent",
+            headers={"x-goog-api-key": self._key, "content-type": "application/json"},
+            payload=body, base_url=self.base_url, timeout=30.0,
+        )
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        parts = [p.get("text", "") for c in data.get("candidates", [])[:1]
+                 for p in c.get("content", {}).get("parts", []) if not p.get("thought")]
+        return "".join(parts).strip()
+
+
 class FakeSTT:
     def __init__(self, text: str = ""):
         self.text = text
@@ -79,4 +116,6 @@ def make_stt(spec: str, config: Config) -> STT:
         return FakeSTT(model)
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor)
+    if vendor in {"gemini", "google"}:
+        return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"))
     raise ValueError(f"unknown STT {spec!r}")

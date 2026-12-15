@@ -102,6 +102,9 @@ public final class BrainProcess {
         for (k, v) in keys where !v.isEmpty { env[k] = v }
         env["PYTHONUNBUFFERED"] = "1"
         p.environment = env
+        // Nothing listens here, so any token file is left over from a crashed
+        // brain. Remove it so the wait below sees only the new brain's token.
+        try? FileManager.default.removeItem(at: BrainToken.fileURL(port: port))
         let log = logURL
         FileManager.default.createFile(atPath: log.path, contents: nil)
         if let h = try? FileHandle(forWritingTo: log) {
@@ -117,7 +120,9 @@ public final class BrainProcess {
         spec = providerSpec
         let deadline = Date().addingTimeInterval(startTimeout)
         while Date() < deadline {
-            if Self.listening(host: host, port: port) { return .started }
+            // The brain writes its token file just after it binds the port;
+            // wait for both so the first connection can authenticate.
+            if Self.listening(host: host, port: port), BrainToken.read(port: port) != nil { return .started }
             if !p.isRunning { break }
             Thread.sleep(forTimeInterval: 0.2)
         }

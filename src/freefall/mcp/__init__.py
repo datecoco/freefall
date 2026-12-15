@@ -13,6 +13,7 @@ from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
 
+from .. import auth
 from ..config import load_config
 from ..server import Session, socket_path
 
@@ -58,14 +59,18 @@ class Bridge:
             self.local = None
 
     async def call(self, op, **args):
-        path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+        port = int(os.getenv("FREEFALL_PORT", "8765"))
+        path = socket_path(port)
+        token = auth.read_brain_token(port)  # None: no brain has published one
         try:
+            if token is None:
+                raise FileNotFoundError
             reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
         except (FileNotFoundError, ConnectionRefusedError):
             pass
         else:
             try:
-                writer.write(json.dumps(dict(op=op, **args)).encode() + b"\n")
+                writer.write(json.dumps(dict(args, op=op, token=token)).encode() + b"\n")
                 await writer.drain()
                 response = json.loads(await reader.readline())
             finally:
@@ -181,4 +186,14 @@ def run(http):
         finally:
             await bridge.close()
 
-    asyncio.run(serve_http())
+    if os.environ.get("FREEFALL_MCP_TOKEN"):
+        return asyncio.run(serve_http())  # the caller chose the token
+    # No token given: make a fresh one for this run and publish it in a 0600
+    # file (deleted on exit); clients read it from there.
+    with auth.issued("mcp", port) as token:
+        os.environ["FREEFALL_MCP_TOKEN"] = token
+        print(f"MCP HTTP token file: {auth.token_path('mcp', port)} (mode 0600, removed on exit)", flush=True)
+        try:
+            asyncio.run(serve_http())
+        finally:
+            os.environ.pop("FREEFALL_MCP_TOKEN", None)

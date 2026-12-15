@@ -352,3 +352,58 @@ make test                     # Python tests, then Swift tests (CI runs the same
 MIT. See [LICENSE](LICENSE).
 
 The optional pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs, whose model and [server code](https://github.com/Steelman-Labs/dexter) are licensed under Apache 2.0. Neither is bundled; you run the server yourself.
+
+---
+
+# 한국어 안내 (이 포크)
+
+> 위의 영어 README는 원본 그대로입니다. 아래는 이 포크에서 추가한 한국어 안내입니다.
+
+## 설치
+
+필요한 것: **macOS 14 이상**, **Command Line Tools** (`xcode-select --install`, Xcode는 필요 없음), **Python 3.11 이상** (또는 [uv](https://docs.astral.sh/uv/)).
+
+```bash
+git clone <이 저장소> && cd freefall
+make app          # Python 두뇌(.venv) + Freefall.app 을 한 번에 빌드 (app/build/Freefall.app)
+make open         # 앱 실행
+make doctor       # 권한·키·모델 점검 (고쳐야 할 것을 쉬운 말로 알려줌)
+make demo         # 키 없이 안전한 드라이런(연습 실행)
+```
+
+## Gemini 키 설정
+
+- **환경 변수**: 터미널에서 `export GEMINI_API_KEY="..."` (`GOOGLE_API_KEY`도 인식). 이 키 하나만 있으면 계획 모델, 위험·완료 판단 모델, 음성 인식까지 모두 Gemini로 동작합니다. 자세한 명령과 설명: [docs/gemini-only.md](docs/gemini-only.md)
+- **앱 안에서**: 설정(Settings) > Models 에서 Provider를 Gemini로 고르고 키를 붙여넣기(Cmd+V) 후 Save. 키는 로그인 키체인에만 저장되고 파일에는 쓰이지 않습니다.
+- `freefall doctor` 의 "Gemini-only check" 항목에서 어떤 부분이 Gemini로 돌아가는지 확인할 수 있습니다.
+
+## macOS 권한
+
+시스템 설정 > 개인정보 보호 및 보안 에서 켭니다. 터미널로 실행하면 그 터미널 앱에, 앱으로 실행하면 Freefall에 허용하세요.
+
+| 권한 | 이유 |
+| --- | --- |
+| 화면 및 시스템 오디오 기록 (화면 기록) | 모델에게 보여줄 화면 프레임을 캡처하기 위해 |
+| 손쉬운 사용 | 버튼 누르기, 입력창 포커스, 글자 입력, 마우스·키보드 개입 감지 |
+| 입력 모니터링 | Esc 두 번(비상 정지)과 직접 조작 시 일시정지를 감지하기 위해 (필요한 경우에만) |
+| 마이크 | 음성 입력(⌃Space 를 누르는 동안만 열림) |
+
+## 안전 수칙
+
+- **항상 드라이런 먼저.** 기본값이 드라이런이라 아무것도 실제로 입력하지 않습니다. 동작을 눈으로 확인한 뒤에만 Background/Drive(실제 입력) 모드를 쓰세요.
+- **비상 정지: Esc 두 번.** 1초 안에 Esc를 두 번 누르면 모든 동작이 멈추고 눌린 키가 풀립니다.
+- **일회용 Gemini 키를 쓰세요.** 언제든 폐기할 수 있는 별도 키를 만들고, 사용량 한도를 걸어 두세요.
+- **캡처 제외 앱.** 비밀번호 관리자(1Password, 키체인 접근, 암호 앱, Bitwarden, Dashlane, LastPass, KeePassXC), 암호화폐 지갑, 일부 은행·결제 앱은 기본으로 화면 캡처에서 제외됩니다. 목록은 `~/Library/Application Support/Freefall/excluded_apps.json` 이며 설정 > Privacy 에서 편집하거나 `--exclude-app`, `--include-app`, `--no-default-excludes` 로 조정합니다. 목록은 완전하지 않으니 자신이 쓰는 앱을 직접 추가하세요. 브라우저 안의 은행 사이트는 앱이 아니므로 제외되지 **않습니다**.
+- **비밀번호 관리자·은행 앱/사이트가 열려 있는 동안에는 사용하지 마세요.**
+- **프롬프트 인젝션 주의.** 웹페이지·이메일·문서에 숨은 지시문을 모델이 따를 수 있습니다. 믿을 수 없는 내용을 보면서 Drive 모드를 쓰지 마세요. 위험한 동작(전송·삭제·결제)은 확인을 요구하지만 완벽하지 않습니다.
+- **토큰 인증.** 두뇌(`127.0.0.1:8765` WebSocket, MCP, 제어 소켓)는 실행할 때마다 새로 만든 랜덤 토큰이 있어야만 접속됩니다. 토큰은 본인만 읽을 수 있는 파일(권한 0600)로 공유되고 종료 시 삭제됩니다. 자세한 프로토콜은 [SECURITY.md](SECURITY.md) 를 보세요.
+
+## 이 포크의 변경점
+
+> **정직한 표시:** Swift(앱) 변경은 리눅스에서 작성되어 **빌드도, 실행도, 테스트도 해 보지 않았습니다.** 작성자가 확인한 것은 Python 쪽 테스트(pytest)뿐입니다. macOS에서 `make test` 와 직접 실행으로 꼭 확인하세요.
+
+1. **로컬 서버 토큰 인증** — WebSocket·MCP(HTTP)·제어 소켓 모두 실행마다 새로 만든 `secrets.token_urlsafe(32)` 토큰 필요, 0600 파일로 공유, 종료 시 삭제, 상수 시간 비교, 브라우저 Origin 검사 유지. (Python: `src/freefall/auth.py`, `server/`, `mcp/` — 테스트 있음 / Swift: `BrainToken.swift`, `BrainConnection.swift`, `BrainProcess.swift` — **미빌드·미테스트**)
+2. **붙여넣기(Cmd+V) 버그 수정** — 원인: 메뉴 막대 앱(accessory)에 편집 메뉴가 없어 Cmd+V/C/X/A/Z 단축키가 전달되지 않음. 표준 Edit 메뉴와 창 단위 단축키 처리를 추가. (`EditMenu.swift`, `main.swift` — **미빌드·미테스트**. 보안 입력창은 AppKit 정책상 복사/잘라내기가 막혀 있고 붙여넣기·전체선택·실행취소만 동작합니다.)
+3. **기본 캡처 제외 목록** — 비밀번호 관리자·지갑·은행 앱 기본 제외, 편집 가능한 `excluded_apps.json`, `--exclude-app` / `--include-app` / `--no-default-excludes`, 설정 화면의 목록 편집, `mss` 폴백이 제외 목록을 무시하지 못하도록 차단. (Python: `src/freefall/excludes.py` — 테스트 있음 / Swift: `ExcludedApps.swift`, `Capture.swift`, `SettingsView.swift` — **미빌드·미테스트**)
+4. **Gemini 전용 실행** — Gemini 판단(decider) 백엔드와 Gemini 음성 인식 추가, Gemini 키만 있으면 계획·판단·음성 인식이 자동으로 Gemini 기본값, `doctor` 에 상태 표시. [docs/gemini-only.md](docs/gemini-only.md) (목킹 테스트만 통과, 실제 Gemini API로는 시험하지 않음)
+5. **문서** — SECURITY.md(토큰 프로토콜, 제외 앱, 프롬프트 인젝션), 이 한국어 섹션.

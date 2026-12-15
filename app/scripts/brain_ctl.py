@@ -5,6 +5,7 @@
     python3 app/scripts/brain_ctl.py run_task "type Jev in the search field and press Search"
 
 This is the same channel the MCP server uses (~/.freefall/control-<port>.sock).
+It authenticates with the brain's per-run token file (see SECURITY.md).
 """
 import json
 import os
@@ -13,13 +14,37 @@ import sys
 from pathlib import Path
 
 
+def token_file(port):
+    """Same place freefall/auth.py writes the brain's per-run token (mode 0600)."""
+    explicit = os.environ.get("FREEFALL_TOKEN_FILE")
+    if explicit:
+        return Path(explicit)
+    base = os.environ.get("FREEFALL_STATE_DIR")
+    if base:
+        d = Path(base)
+    elif sys.platform == "darwin":
+        d = Path.home() / "Library" / "Application Support" / "Freefall" / "run"
+    else:
+        d = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "freefall"
+    return d / f"brain-{port}.token"
+
+
+def read_token(port):
+    p = token_file(port)
+    info = p.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        sys.exit(f"{p} must be owned by you with mode 0600")
+    return p.read_text().strip()
+
+
 def call(op, **args):
     port = int(os.getenv("FREEFALL_PORT", "8765"))
     path = Path.home() / ".freefall" / f"control-{port}.sock"
+    token = read_token(port)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(float(os.getenv("FREEFALL_CTL_TIMEOUT", "120")))
         s.connect(str(path))
-        s.sendall(json.dumps({"op": op, **args}).encode() + b"\n")
+        s.sendall(json.dumps({"op": op, "token": token, **args}).encode() + b"\n")
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = s.recv(65536)

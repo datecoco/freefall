@@ -538,7 +538,7 @@ class Session:
             from ..capture.displays import pick_display
 
             self.capture = Capturer(
-                make_backend("auto", self.cfg.exclude_bundle_ids),
+                make_backend("auto", self.cfg.excluded_apps()),
                 pick_display(self.cfg.display),
                 self.clock,
                 self.ring,
