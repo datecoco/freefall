@@ -1,0 +1,125 @@
+#!/bin/bash
+# Freefall 터미널 런처 (macOS). 더블클릭하거나 터미널에서 실행하세요.
+# - API 키를 파일에 쓰거나 화면에 출력하지 않습니다 (이번 실행의 환경변수에만 보관).
+# - 기본은 연습 모드(dry-run)입니다. 실제 모드는 "실제"를 입력해야만 시작됩니다.
+
+# 더블클릭하면 현재 폴더가 홈일 수 있으므로, 이 스크립트가 있는 폴더로 이동
+cd "$(dirname "$0")" || { echo "폴더로 이동하지 못했습니다."; exit 1; }
+ROOT="$(pwd)"
+PY="$ROOT/.venv/bin/python"
+
+on_int() { echo; echo "중단했습니다. 안녕히 가세요."; exit 0; }
+trap on_int INT
+
+# 명령을 실행하고, Ctrl+C 는 해당 명령만 멈추게 한 뒤 메뉴로 돌아온다
+run_cmd() {
+  trap ':' INT
+  "$@"
+  local rc=$?
+  trap on_int INT
+  echo
+  echo "(종료 코드: $rc) 메뉴로 돌아갑니다."
+}
+
+echo "=============================="
+echo "  Freefall 돌려보기"
+echo "=============================="
+
+# 1) 설치 확인
+if [ ! -x "$PY" ]; then
+  echo "처음 실행이라 .venv 가 없습니다. 설치를 먼저 진행합니다 (scripts/install.sh --brain)."
+  echo "몇 분 걸릴 수 있습니다."
+  if ! sh "$ROOT/scripts/install.sh" --brain || [ ! -x "$PY" ]; then
+    echo "설치에 실패했습니다. 위 오류 메시지를 확인해 주세요."
+    exit 1
+  fi
+fi
+
+# 2) Gemini 키 (환경변수에 없을 때만 숨김 입력으로 받음, 파일에는 저장하지 않음)
+HAVE_KEY=0
+if [ -n "${GEMINI_API_KEY:-}" ] || [ -n "${GOOGLE_API_KEY:-}" ]; then
+  HAVE_KEY=1
+  echo "Gemini 키가 환경변수에 이미 있습니다. (값은 표시하지 않습니다)"
+else
+  echo "Gemini API 키가 없습니다. 붙여넣기 하세요 (화면에 표시되지 않습니다)."
+  echo "그냥 Enter 를 누르면 키 없이 오프라인 데모 모델로 진행합니다."
+  printf "Gemini 키: "
+  IFS= read -r -s KEY_IN
+  echo
+  if [ -n "$KEY_IN" ]; then
+    export GEMINI_API_KEY="$KEY_IN"
+    HAVE_KEY=1
+    echo "키를 이번 실행 동안만 메모리에 보관합니다. 파일에 저장하지 않습니다."
+  fi
+  unset KEY_IN
+fi
+
+# 지시문을 받아 실행한다. $1 = dry | live
+ask_and_run() {
+  local mode="$1" text
+  if [ "$mode" = live ] && [ "$HAVE_KEY" -ne 1 ]; then
+    echo "Gemini 키가 없어 실제 모드는 실행하지 않습니다."
+    return
+  fi
+  if [ "$HAVE_KEY" -eq 0 ]; then
+    echo "키가 없어서 오프라인 데모 모델(fake:demo, --decider local)로 대신 실행합니다."
+  fi
+  printf "시킬 일을 한국어로 적어 주세요 (예: 다운로드 폴더 열어줘): "
+  IFS= read -r text || { echo; return; }
+  if [ -z "$text" ]; then echo "내용이 비어 있어 취소합니다."; return; fi
+
+  local args=(run --text "$text")
+  if [ "$HAVE_KEY" -eq 1 ]; then
+    args+=(--provider gemini:gemini-3.1-flash-lite --decider gemini:gemini-3.1-flash-lite)
+  else
+    args+=(--provider fake:demo --decider local)
+  fi
+  if [ "$mode" = live ]; then args+=(--live); else args+=(--dry-run); fi
+  run_cmd "$PY" -m freefall.cli "${args[@]}"
+}
+
+while true; do
+  echo
+  echo "------------------------------"
+  echo " 1) 점검 (doctor)"
+  echo " 2) 연습 모드로 시켜보기 (dry-run, 기본)"
+  echo " 3) 키 없이 데모 연습"
+  echo " 4) 실제 모드로 시켜보기 (--live)  ⚠ 진짜로 클릭/입력합니다"
+  echo " 5) 끝내기"
+  echo "------------------------------"
+  printf "번호를 고르세요 [2]: "
+  IFS= read -r choice || { echo; echo "입력이 끝나 종료합니다."; exit 0; }
+  choice="${choice:-2}"
+
+  case "$choice" in
+    1) run_cmd "$PY" -m freefall.cli doctor ;;
+    2) ask_and_run dry ;;
+    3)
+      echo "키 없이 오프라인 데모(fake:demo)를 연습 모드로 실행합니다. 네트워크 요청은 하지 않습니다."
+      run_cmd "$PY" -m freefall.cli run --text "demo" --provider fake:demo --decider local --dry-run
+      ;;
+    4)
+      if [ "$HAVE_KEY" -ne 1 ]; then
+        echo
+        echo "실제 모드는 Gemini 키가 있어야만 실행할 수 있습니다."
+        echo "키 없이 실행하면 오프라인 데모 모델이 진짜로 클릭/입력을 보낼 수 있어 위험하므로 거부합니다."
+        echo "프로그램을 다시 시작해 Gemini 키를 입력하거나, 연습 모드(2, 3번)를 사용하세요."
+        continue
+      fi
+      echo
+      echo "!!! 경고: 실제 모드입니다 !!!"
+      echo "Freefall 이 진짜로 마우스와 키보드를 조작합니다. 되돌릴 수 없는 일이 생길 수 있습니다."
+      echo "비밀번호 관리자·은행·결제 화면이 열려 있지 않은지 확인하세요."
+      echo "멈추려면 Esc 를 두 번 누르세요."
+      printf '계속하려면 "실제" 라고 입력하세요 (그 외 입력은 취소): '
+      IFS= read -r confirm || { echo; continue; }
+      if [ "$confirm" = "실제" ]; then
+        ask_and_run live
+      else
+        echo "취소했습니다. 연습 모드로 돌아갑니다."
+      fi
+      ;;
+    5|q|Q) echo "안녕히 가세요."; exit 0 ;;
+    *) echo "1~5 중에서 골라 주세요." ;;
+  esac
+done

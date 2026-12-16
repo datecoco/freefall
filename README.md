@@ -407,3 +407,9 @@ make demo         # 키 없이 안전한 드라이런(연습 실행)
 3. **기본 캡처 제외 목록** — 비밀번호 관리자·지갑·은행 앱 기본 제외, 편집 가능한 `excluded_apps.json`, `--exclude-app` / `--include-app` / `--no-default-excludes`, 설정 화면의 목록 편집, `mss` 폴백이 제외 목록을 무시하지 못하도록 차단. (Python: `src/freefall/excludes.py` — 테스트 있음 / Swift: `ExcludedApps.swift`, `Capture.swift`, `SettingsView.swift` — **미빌드·미테스트**)
 4. **Gemini 전용 실행** — Gemini 판단(decider) 백엔드와 Gemini 음성 인식 추가, Gemini 키만 있으면 계획·판단·음성 인식이 자동으로 Gemini 기본값, `doctor` 에 상태 표시. [docs/gemini-only.md](docs/gemini-only.md) (목킹 테스트만 통과, 실제 Gemini API로는 시험하지 않음)
 5. **문서** — SECURITY.md(토큰 프로토콜, 제외 앱, 프롬프트 인젝션), 이 한국어 섹션.
+
+### 터미널로 바로 돌려보기
+
+macOS에서 `돌려보기.command` 를 Finder에서 더블클릭하거나 터미널에서 `./돌려보기.command` 로 실행하세요. `.venv` 가 없으면 `scripts/install.sh --brain` 을 먼저 실행하고, 숫자 메뉴(점검·연습·데모·실제)로 안내합니다.
+Gemini 키는 환경변수에 없을 때만 숨김 입력으로 받으며 파일에 저장하지 않습니다. 키가 없으면 오프라인 데모 모델(`fake:demo`)로 동작합니다.
+기본은 항상 연습 모드(dry-run)이고, 실제 모드는 "실제"를 입력해야만 시작됩니다. 멈추려면 Esc 를 두 번 누르세요.
