@@ -35,11 +35,37 @@ if [ ! -x "$PY" ]; then
   fi
 fi
 
-# 2) Gemini 키 (환경변수에 없을 때만 숨김 입력으로 받음, 파일에는 저장하지 않음)
+# 저장된 키 파일(~/.freefall/gemini.key)에서 키를 읽어 GEMINI_API_KEY 로 export 한다.
+# 파일이 없거나 비었거나 권한이 느슨하면 실패(return 1)하며, 값은 절대 출력하지 않는다.
+load_saved_key() {
+  local f="$HOME/.freefall/gemini.key" mode val
+  [ -f "$f" ] || return 1
+  mode="$(stat -f '%Lp' "$f" 2>/dev/null | head -n 1)"
+  case "$mode" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;; *) mode="$(stat -c '%a' "$f" 2>/dev/null)" ;; esac
+  case "$mode" in
+    ''|*[!0-7]*) echo "키 파일 권한을 확인하지 못해 사용하지 않습니다: $f"; return 1 ;;
+  esac
+  if [ "${mode: -2}" != "00" ]; then
+    echo "경고: $f 권한이 $mode 로 다른 사용자도 읽을 수 있어 사용하지 않습니다."
+    echo "      'chmod 600 $f' 로 고친 뒤 다시 실행하세요. 지금은 직접 입력받습니다."
+    return 1
+  fi
+  val="$(cat "$f" 2>/dev/null)" || return 1
+  val="${val#"${val%%[![:space:]]*}"}"   # 앞 공백 제거
+  val="${val%"${val##*[![:space:]]}"}"   # 끝 줄바꿈/공백 제거
+  [ -n "$val" ] || return 1
+  export GEMINI_API_KEY="$val"
+  return 0
+}
+
+# 2) Gemini 키 (환경변수 > ~/.freefall/gemini.key > 숨김 입력 순서, 이 스크립트는 키를 파일에 쓰지 않음)
 HAVE_KEY=0
 if [ -n "${GEMINI_API_KEY:-}" ] || [ -n "${GOOGLE_API_KEY:-}" ]; then
   HAVE_KEY=1
   echo "Gemini 키가 환경변수에 이미 있습니다. (값은 표시하지 않습니다)"
+elif load_saved_key; then
+  HAVE_KEY=1
+  echo "저장된 Gemini 키를 불러왔습니다 (~/.freefall/gemini.key). (값은 표시하지 않습니다)"
 else
   echo "Gemini API 키가 없습니다. 붙여넣기 하세요 (화면에 표시되지 않습니다)."
   echo "그냥 Enter 를 누르면 키 없이 오프라인 데모 모델로 진행합니다."
