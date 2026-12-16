@@ -534,6 +534,44 @@ def cmd_run(args) -> int:
 
 
 # ---------------------------------------------------------------------- replay
+def cmd_live(args) -> int:
+    """`freefall live`: realtime voice session without the menu-bar app (see live_cli.py)."""
+    from .live import LIVE_VENDORS
+
+    cfg = _config_from_args(args)
+    if args.grounder is not None:
+        cfg.grounder = args.grounder
+    spec = args.live_provider or cfg.live_provider
+    vendor = split_spec(spec)[0]
+    if vendor not in LIVE_VENDORS:
+        print(f"알 수 없는 실시간 모델입니다: {spec}")
+        return 2
+    if args.live and vendor == "fake":
+        print(f"실제 모드(--live)는 {spec} 로 쓸 수 없습니다. 이 모델은 화면을 보지 않는 시험용입니다.")
+        return 2
+    if not _vendor_has_key(cfg, spec):
+        print(f"{spec} 에 필요한 API 키가 없습니다. (키 값은 표시하지 않습니다) 키를 환경변수로 넣고 다시 실행하세요.")
+        return 2
+    if not _vendor_has_key(cfg, cfg.decider):
+        print(f"안전 검사 모델 {cfg.decider} 의 키가 없어 오프라인 'local' 검사기를 씁니다.")
+        cfg.decider = "local"
+    if cfg.grounder and not _vendor_has_key(cfg, cfg.grounder):
+        print("화면 위치 찾기 모델의 키가 없어 접근성(AX) 정보만 씁니다.")
+        cfg.grounder = ""
+    if args.live and not args.yes_live:
+        print("⚠ 실제 모드입니다: 마우스와 키보드를 진짜로 조작합니다. Esc 를 두 번 누르면 멈춥니다.")
+        if input("계속하려면 '실제' 라고 입력하세요: ").strip() != "실제":
+            print("취소했습니다.")
+            return 2
+    from .live_cli import run_live
+
+    try:
+        return asyncio.run(run_live(args, cfg))
+    except KeyboardInterrupt:
+        print("\n멈췄습니다 (Ctrl+C). 눌려 있던 키는 모두 뗐습니다.")
+        return 130
+
+
 def cmd_replay(args) -> int:
     from .brain import timing_table
     from .clock import ActionTiming
@@ -645,6 +683,24 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-tap", action="store_true", help="do not install the listen-only input tap")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
+
+    lv = sub.add_parser("live", help="실시간 음성 모드 (Gemini Live), 앱 없이 터미널에서")
+    common(lv)
+    lv.add_argument("--live-provider", help="vendor:model (default gemini-live:gemini-4-live)")
+    lv.add_argument("--decider", help="안전 검사 모델 (default from config)")
+    lv.add_argument("--grounder", help="화면 위치 찾기 모델, '' = AX 만")
+    lv.add_argument("--mic-device", help="microphone: device number or part of its name "
+                    "(default: system default; env FREEFALL_MIC_DEVICE)")
+    lv.add_argument("--wav", help="마이크 대신 16-bit WAV 파일을 실시간 속도로 흘려 넣기 (시험용)")
+    lv.add_argument("--wav-tail", type=float, default=8.0, help="WAV 가 끝난 뒤 답을 기다리는 초 (default 8)")
+    lv.add_argument("--seconds", type=float, help="이 시간(초)이 지나면 자동 종료 (시험용)")
+    lmode = lv.add_mutually_exclusive_group()
+    lmode.add_argument("--dry-run", action="store_true", default=True, help="아무것도 주입하지 않음 (default)")
+    lmode.add_argument("--live", action="store_true", help="실제로 클릭/입력")
+    lv.add_argument("--yes-live", action="store_true", help="--live 확인 질문 건너뛰기 (런처가 이미 확인함)")
+    lv.add_argument("--fps", type=float)
+    lv.add_argument("--no-tap", action="store_true", help="Esc 두 번 감지(입력 탭)를 켜지 않음 (dry-run 만)")
+    lv.set_defaults(func=cmd_live)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)

@@ -104,14 +104,10 @@ ask_and_run() {
   run_cmd "$PY" -m freefall.cli "${args[@]}"
 }
 
-# 목소리로 시키기 (항상 연습 모드). 실제 모드로는 목소리를 쓰지 않습니다.
-voice_run() {
-  if [ "$HAVE_KEY" -ne 1 ]; then
-    echo
-    echo "목소리 모드는 Gemini 키가 필요합니다."
-    echo "프로그램을 다시 시작해 Gemini 키를 입력한 뒤 사용하세요."
-    return
-  fi
+# 마이크 준비: sounddevice 확인/설치 후 마이크를 고른다. 결과는 MIC_ARGS 에 담는다.
+# 실패하면 return 1 (시스템 오디오 설정은 바꾸지 않습니다).
+MIC_ARGS=()
+pick_mic() {
   if ! "$PY" -c 'import sounddevice' >/dev/null 2>&1; then
     echo
     echo "마이크를 쓰려면 'sounddevice' 라는 부품이 필요한데 아직 없습니다."
@@ -120,16 +116,10 @@ voice_run() {
       echo
       echo "설치에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요."
       echo "지금은 메뉴로 돌아갑니다."
-      return
+      return 1
     fi
     echo "설치했습니다."
   fi
-  echo
-  echo "【목소리로 시키기 - 연습 모드】"
-  echo " - 마이크에 대고 \"다운로드 폴더 열어줘\" 처럼 말하면 됩니다."
-  echo " - 연습 모드라서 실제로 클릭하거나 입력하지 않습니다."
-  echo " - 멈추려면 Esc 를 1초 안에 두 번 누르거나, Ctrl+C 를 누르세요."
-  echo
   # 입력 장치 확인 (시스템 설정은 바꾸지 않습니다)
   local info
   info="$("$PY" - <<'PYEOF' 2>/dev/null
@@ -160,14 +150,32 @@ PYEOF
   echo
   local mic_choice
   read -r -p "마이크 번호를 입력하세요 (그냥 Enter 면 기본 마이크): " mic_choice
-  local mic_args=()
+  MIC_ARGS=()
   case "$mic_choice" in
     ""|*[!0-9]*) [ -n "$mic_choice" ] && echo "숫자가 아니라서 기본 마이크를 씁니다." ;;
-    *) mic_args=(--mic-device "$mic_choice") ;;
+    *) MIC_ARGS=(--mic-device "$mic_choice") ;;
   esac
+  return 0
+}
+
+# 목소리로 시키기 (항상 연습 모드). 실제 모드로는 목소리를 쓰지 않습니다.
+voice_run() {
+  if [ "$HAVE_KEY" -ne 1 ]; then
+    echo
+    echo "목소리 모드는 Gemini 키가 필요합니다."
+    echo "프로그램을 다시 시작해 Gemini 키를 입력한 뒤 사용하세요."
+    return
+  fi
+  echo
+  echo "【목소리로 시키기 - 연습 모드】"
+  echo " - 마이크에 대고 \"다운로드 폴더 열어줘\" 처럼 말하면 됩니다."
+  echo " - 연습 모드라서 실제로 클릭하거나 입력하지 않습니다."
+  echo " - 멈추려면 Esc 를 1초 안에 두 번 누르거나, Ctrl+C 를 누르세요."
+  echo
+  pick_mic || return
   echo
   trap ':' INT
-  "$PY" -m freefall.cli run --voice ${mic_args[@]+"${mic_args[@]}"} --provider gemini:gemini-3.1-flash-lite --decider gemini:gemini-3.1-flash-lite --dry-run
+  "$PY" -m freefall.cli run --voice ${MIC_ARGS[@]+"${MIC_ARGS[@]}"} --provider gemini:gemini-3.1-flash-lite --decider gemini:gemini-3.1-flash-lite --dry-run
   local rc=$?
   trap on_int INT
   echo
@@ -182,6 +190,46 @@ PYEOF
   fi
 }
 
+# 실시간 음성 모드 (Gemini Live). $1 = dry | live. 실제 모드 확인은 호출하는 쪽에서 이미 받았습니다.
+live_voice_run() {
+  local mode="$1"
+  if [ "$HAVE_KEY" -ne 1 ]; then
+    echo
+    echo "실시간 음성 모드는 Gemini 키가 필요합니다."
+    echo "프로그램을 다시 시작해 Gemini 키를 입력한 뒤 사용하세요."
+    return
+  fi
+  echo
+  if [ "$mode" = live ]; then
+    echo "【실시간 음성 - 실제 모드 ⚠】"
+    echo " - 말하면 바로바로 반응하고, 진짜로 마우스와 키보드를 조작합니다."
+  else
+    echo "【실시간 음성 - 연습 모드】"
+    echo " - 말하면 바로바로 반응합니다. 실행하려는 명령이 화면에 보이지만 실제로 클릭하지 않습니다."
+  fi
+  echo " - 마이크에 대고 \"다운로드 폴더 열어줘\" 처럼 편하게 말해 보세요. 끝까지 말하지 않아도 움직일 수 있어요."
+  echo " - 내 화면이 Gemini 로 전송됩니다. 비밀번호나 은행 화면은 닫아 두세요."
+  echo " - 멈추려면 Esc 를 1초 안에 두 번 누르거나, Ctrl+C 를 누르세요."
+  echo
+  pick_mic || return
+  local args=(live --live-provider gemini-live:gemini-4-live --decider gemini:gemini-3.1-flash-lite)
+  args+=(${MIC_ARGS[@]+"${MIC_ARGS[@]}"})
+  if [ "$mode" = live ]; then args+=(--live --yes-live); else args+=(--dry-run); fi
+  echo
+  trap ':' INT
+  "$PY" -m freefall.cli "${args[@]}"
+  local rc=$?
+  trap on_int INT
+  echo
+  echo "(종료 코드: $rc) 메뉴로 돌아갑니다."
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then
+    echo
+    echo "※ 확인해 보세요: 시스템 설정 > 개인정보 보호 및 보안 에서 터미널에"
+    echo "   '마이크', '화면 및 시스템 오디오 녹음', '입력 모니터링'(Esc 두 번 정지), '손쉬운 사용'(실제 모드) 권한이 있는지."
+    echo "   바꾼 뒤에는 터미널을 완전히 종료했다가 다시 열어야 합니다."
+  fi
+}
+
 while true; do
   echo
   echo "------------------------------"
@@ -191,6 +239,8 @@ while true; do
   echo " 4) 실제 모드로 시켜보기 (--live)  ⚠ 진짜로 클릭/입력합니다"
   echo " 5) 끝내기"
   echo " 6) 목소리로 시키기 (연습 모드, 실제로 클릭하지 않음)"
+  echo " 7) 실시간 음성 (연습 모드, 실제로 클릭하지 않음)"
+  echo " 8) 실시간 음성 (실제 모드) ⚠ 진짜로 클릭/입력합니다"
   echo "------------------------------"
   printf "번호를 고르세요 [2]: "
   IFS= read -r choice || { echo; echo "입력이 끝나 종료합니다."; exit 0; }
@@ -226,6 +276,27 @@ while true; do
       ;;
     5|q|Q) echo "안녕히 가세요."; exit 0 ;;
     6) voice_run ;;
-    *) echo "1~6 중에서 골라 주세요." ;;
+    7) live_voice_run dry ;;
+    8)
+      if [ "$HAVE_KEY" -ne 1 ]; then
+        echo
+        echo "실제 모드는 Gemini 키가 있어야만 실행할 수 있습니다."
+        echo "프로그램을 다시 시작해 Gemini 키를 입력하거나, 연습 모드(7번)를 사용하세요."
+        continue
+      fi
+      echo
+      echo "!!! 경고: 실시간 음성 실제 모드입니다 !!!"
+      echo "말하는 대로 Freefall 이 진짜로 마우스와 키보드를 조작합니다. 되돌릴 수 없는 일이 생길 수 있습니다."
+      echo "비밀번호 관리자·은행·결제 화면이 열려 있지 않은지 확인하세요."
+      echo "멈추려면 Esc 를 두 번 누르세요."
+      printf '계속하려면 "실제" 라고 입력하세요 (그 외 입력은 취소): '
+      IFS= read -r confirm || { echo; continue; }
+      if [ "$confirm" = "실제" ]; then
+        live_voice_run live
+      else
+        echo "취소했습니다. 연습 모드로 돌아갑니다."
+      fi
+      ;;
+    *) echo "1~8 중에서 골라 주세요." ;;
   esac
 done
