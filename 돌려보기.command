@@ -158,6 +158,30 @@ PYEOF
   return 0
 }
 
+# 화면 기록 권한 확인 (CGPreflightScreenCaptureAccess). 꺼져 있으면 안내를 보여 주고 return 1.
+# 확인할 수 없으면(결과 unknown) 통과시킵니다. 시스템 설정은 바꾸지 않습니다.
+check_screen_permission() {
+  local r
+  r="$("$PY" - <<'PYEOF' 2>/dev/null
+try:
+    import Quartz
+    print("ok" if Quartz.CGPreflightScreenCaptureAccess() else "denied")
+except Exception:
+    print("unknown")
+PYEOF
+)"
+  if [ "$r" = "denied" ]; then
+    echo
+    echo "⚠ 터미널 앱에 '화면 기록' 권한이 없어서 화면을 볼 수 없습니다. 마이크 문제가 아닙니다."
+    echo "  해결 순서:"
+    echo "   1) 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음 을 엽니다."
+    echo "   2) 목록에서 '터미널' 을 켭니다. (다른 터미널 앱을 쓰면 그 앱을 켭니다)"
+    echo "   3) 터미널을 완전히 종료(Cmd+Q)한 뒤 다시 열고, 이 프로그램을 다시 실행합니다."
+    return 1
+  fi
+  return 0
+}
+
 # 목소리로 시키기 (항상 연습 모드). 실제 모드로는 목소리를 쓰지 않습니다.
 voice_run() {
   if [ "$HAVE_KEY" -ne 1 ]; then
@@ -211,6 +235,7 @@ live_voice_run() {
   echo " - 내 화면이 Gemini 로 전송됩니다. 비밀번호나 은행 화면은 닫아 두세요."
   echo " - 멈추려면 Esc 를 1초 안에 두 번 누르거나, Ctrl+C 를 누르세요."
   echo
+  check_screen_permission || return
   pick_mic || return
   local args=(live --live-provider gemini-live:gemini-4-live --decider gemini:gemini-3.1-flash-lite)
   args+=(${MIC_ARGS[@]+"${MIC_ARGS[@]}"})
@@ -224,8 +249,10 @@ live_voice_run() {
   echo "(종료 코드: $rc) 메뉴로 돌아갑니다."
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then
     echo
-    echo "※ 확인해 보세요: 시스템 설정 > 개인정보 보호 및 보안 에서 터미널에"
-    echo "   '마이크', '화면 및 시스템 오디오 녹음', '입력 모니터링'(Esc 두 번 정지), '손쉬운 사용'(실제 모드) 권한이 있는지."
+    echo "※ 가장 흔한 원인은 '화면 및 시스템 오디오 녹음' 권한(터미널)입니다. 마이크 문제가 아닐 수 있어요."
+    echo "   시스템 설정 > 개인정보 보호 및 보안 에서 터미널에"
+    echo "   '화면 및 시스템 오디오 녹음', '마이크', '입력 모니터링'(Esc 두 번 정지), '손쉬운 사용'(실제 모드) 권한이 있는지 확인하세요."
+    echo "   세션 기록은 ~/.freefall/logs/ 에 있습니다."
     echo "   바꾼 뒤에는 터미널을 완전히 종료했다가 다시 열어야 합니다."
   fi
 }
@@ -247,7 +274,7 @@ while true; do
   choice="${choice:-2}"
 
   case "$choice" in
-    1) run_cmd "$PY" -m freefall.cli doctor ;;
+    1) check_screen_permission; run_cmd "$PY" -m freefall.cli doctor ;;
     2) ask_and_run dry ;;
     3)
       echo "키 없이 오프라인 데모(fake:demo)를 연습 모드로 실행합니다. 네트워크 요청은 하지 않습니다."

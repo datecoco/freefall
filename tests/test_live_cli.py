@@ -110,3 +110,92 @@ def test_confirm_prompt_in_terminal_uses_yes_no():
 
     assert asyncio.run(go("y")) is True
     assert asyncio.run(go("")) is False
+
+
+# ---------------------------------------------------- permission, log, meter
+import os
+import stat
+
+from freefall import live_cli
+
+
+@pytest.fixture(autouse=True)
+def _home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+def run_logged(a, tmp_path, **kw):
+    out, meters = [], []
+    cfg = Config(provider="fake:scripted", decider="local", grounder="", live_provider="fake:fixture")
+    kw.setdefault("capture_factory", Cap)
+    rc = asyncio.run(run_live(a, cfg, say=out.append, meter=meters.append, log_dir=tmp_path / "logs",
+                              source=source([("v", 12), ("q", 20)]), mic_info=("테스트 마이크", True), **kw))
+    return rc, "\n".join(out), meters
+
+
+def test_screen_permission_denied_is_explained_before_starting(tmp_path):
+    rc, text, _ = run_logged(args(), tmp_path, preflight=lambda: False)
+    assert rc == 2
+    assert "'화면 기록' 권한이 없어서" in text and "마이크 문제가 아닙니다" in text
+    assert "Cmd+Q" in text and "화면 및 시스템 오디오 녹음" in text
+    assert "실시간 음성 모드를 시작" not in text
+
+
+def test_no_frames_shows_capturer_error_and_stats(tmp_path, monkeypatch):
+    class Dead:
+        last_error = "not authorized"
+        stats = {"grabs": 0, "errors": 7}
+
+        def __init__(self, s):
+            pass
+
+        def stop(self):
+            pass
+
+    async def no_wait(self, t):
+        return False
+
+    monkeypatch.setattr(type(Session_ring()), "wait_first", no_wait)
+    rc, text, _ = run_logged(args(), tmp_path, capture_factory=Dead)
+    assert rc == 2
+    assert "not authorized" in text and "'errors': 7" in text and "마이크 문제가 아닙니다" in text
+
+
+def Session_ring():
+    from freefall.capture.ring import FrameRing
+    return FrameRing()
+
+
+def test_session_log_permissions_content_and_no_secrets(tmp_path, monkeypatch, scripted):
+    monkeypatch.setenv("GEMINI_API_KEY", "SECRETKEY12345678")
+    rc, text, meters = run_logged(args(), tmp_path)
+    assert rc == 0
+    logs = list((tmp_path / "logs").glob("live-*.log"))
+    assert len(logs) == 1
+    assert stat.S_IMODE(os.stat(tmp_path / "logs").st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(logs[0]).st_mode) == 0o600
+    body = logs[0].read_text()
+    assert "들은 말" in body and "실행하려는 명령" in body and "테스트 마이크" in body
+    assert "SECRETKEY" not in body
+    assert f"기록: {logs[0]}" in text.splitlines()[-1]
+
+
+def test_log_scrubs_key_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "SECRETKEY12345678")
+    log = live_cli.SessionLog(tmp_path / "l")
+    log.write("오류 SECRETKEY12345678 와 AIzaSyA1234567890123456789012345")
+    log.close()
+    assert "SECRET" not in log.path.read_text() and "AIza" not in log.path.read_text()
+
+
+def test_mic_meter_helpers():
+    assert live_cli.level_db(b"\0" * 100) == -96.0
+    assert -15 < live_cli.level_db(tone(1)) < -12
+    assert live_cli.level_bar(-70) == "▁" and live_cli.level_bar(-5) == "█"
+
+
+def test_meter_emitted_about_once_per_second(tmp_path, monkeypatch):
+    seq = iter(x * 0.5 for x in range(10000))
+    monkeypatch.setattr(live_cli.time, "monotonic", lambda: next(seq))
+    rc, _, meters = run_logged(args(), tmp_path)
+    assert meters and all(m.startswith("🎤 마이크 소리:") and "dBFS" in m for m in meters)

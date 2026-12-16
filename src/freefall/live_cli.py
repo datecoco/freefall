@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import array
 import asyncio
+import math
 import os
+import re
 import struct
 import sys
 import time
@@ -196,12 +198,135 @@ async def mic_source(idx):
         yield pcm
 
 
+# ------------------------------------------------- permission, log, meter
+SCREEN_HELP = (
+    "터미널 앱에 '화면 기록' 권한이 없어서 화면을 볼 수 없습니다. 마이크 문제가 아닙니다.",
+    "해결 순서:",
+    "  1) 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음 을 엽니다.",
+    "  2) 목록에서 '터미널' 을 켭니다. (다른 터미널 앱을 쓰면 그 앱을 켭니다)",
+    "  3) 터미널을 완전히 종료(Cmd+Q)한 뒤 다시 열고, 한 번 더 실행합니다.",
+)
+
+
+def screen_access() -> bool | None:
+    """CGPreflightScreenCaptureAccess: True/False, or None if it can't be asked (not macOS)."""
+    try:
+        import Quartz
+
+        return bool(Quartz.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return None
+
+
+def level_db(pcm: bytes) -> float:
+    """RMS of PCM16LE in dBFS (-96 for silence)."""
+    a = array.array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    if not a:
+        return -96.0
+    rms = math.sqrt(sum(x * x for x in a) / len(a))
+    return max(-96.0, 20 * math.log10(rms / 32768)) if rms > 0 else -96.0
+
+
+def level_bar(db: float) -> str:
+    """-60..-10 dBFS onto eight block heights."""
+    blocks = "▁▂▃▄▅▆▇█"
+    return blocks[max(0, min(7, int((db + 60) / 50 * 7.999)))]
+
+
+class Console:
+    """Prints lines, plus one in-place meter line that never gets mixed into them."""
+
+    def __init__(self):
+        self.tty = sys.stdout.isatty()
+        self.dirty = False
+
+    def say(self, msg):
+        if self.dirty:
+            print("\r\033[K", end="")
+            self.dirty = False
+        print(msg, flush=True)
+
+    def meter(self, text):
+        if self.tty:
+            print("\r\033[K" + text, end="", flush=True)
+            self.dirty = True
+        else:
+            print(text, flush=True)
+
+
+class SessionLog:
+    """~/.freefall/logs/live-YYYYmmdd-HHMMSS.log (dir 700, file 600): the text lines only.
+    Never frames or audio; API key values are scrubbed from every line."""
+
+    def __init__(self, directory=None):
+        self.path = None
+        self.f = None
+        try:
+            d = Path(directory) if directory else Path.home() / ".freefall" / "logs"
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(d, 0o700)
+            self.path = d / time.strftime("live-%Y%m%d-%H%M%S.log")
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.chmod(self.path, 0o600)
+            self.f = os.fdopen(fd, "a", encoding="utf-8")
+        except OSError:
+            self.path = self.f = None
+
+    def write(self, line: str) -> None:
+        if self.f is None:
+            return
+        for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+            v = os.environ.get(k)
+            if v and len(v) >= 8:
+                line = line.replace(v, "[키 숨김]")
+        line = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[키 숨김]", line)
+        try:
+            self.f.write(time.strftime("%H:%M:%S ") + line.replace("\r", "") + "\n")
+            self.f.flush()
+        except OSError:
+            pass
+
+    def close(self):
+        if self.f is not None:
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            self.f = None
+
+
 # ------------------------------------------------------------------- run
 def describe_args(args) -> str:
     return "실제 모드 ⚠ 진짜로 클릭/입력합니다" if args.live else "연습 모드 (아무것도 클릭/입력하지 않습니다)"
 
 
-async def run_live(args, cfg, *, say=None, capture_factory=None, source=None, mic_info=None) -> int:
+async def run_live(args, cfg, *, say=None, meter=None, log_dir=None, **kw) -> int:
+    """Run one session with a text log of what was shown (see SessionLog)."""
+    console = Console()
+    if say is None:
+        say, default_meter = console.say, console.meter
+    else:
+        default_meter = lambda text: None  # noqa: E731  (tests/embedding: no in-place line)
+    meter = meter or default_meter
+    log = SessionLog(log_dir)
+
+    def tee(msg):
+        for part in str(msg).split("\n"):
+            log.write(part)
+        say(msg)
+
+    try:
+        rc = await _run_live(args, cfg, tee, meter, log, **kw)
+    finally:
+        if log.path is not None:
+            say(f"기록: {log.path}")
+        log.close()
+    return rc
+
+
+async def _run_live(args, cfg, say, meter, log, *, capture_factory=None, source=None, mic_info=None,
+                    preflight=None) -> int:
     """Run one session. Returns a process exit code.
 
     capture_factory(session) -> object with .stop(), pushes frames into session.ring (tests);
@@ -210,7 +335,6 @@ async def run_live(args, cfg, *, say=None, capture_factory=None, source=None, mi
     from .providers._http import aclose_all
     from .safety import KillSwitch
 
-    say = say or (lambda m: print(m, flush=True))
     live = bool(args.live)
     s = TerminalSession(cfg, say)
     s.dry = not live
@@ -253,7 +377,12 @@ async def run_live(args, cfg, *, say=None, capture_factory=None, source=None, mi
         else:
             mic_label = (mic_info[0] + (" (기본 입력)" if mic_info[1] else "")) if mic_info else "테스트 입력"
 
-        # ---- screen
+        # ---- screen (ask the OS first: a denied permission only shows up as silence later)
+        check = preflight or (screen_access if capture_factory is None else (lambda: True))
+        if check() is False:
+            for line in SCREEN_HELP:
+                say(line)
+            return 2
         if capture_factory is not None:
             capturer = capture_factory(s)
         else:
@@ -268,10 +397,18 @@ async def run_live(args, cfg, *, say=None, capture_factory=None, source=None, mi
                 ).start()
             except Exception as exc:
                 say(f"화면을 캡처할 수 없습니다: {exc}")
-                say("시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음 에서 터미널을 켜 주세요.")
+                for line in SCREEN_HELP:
+                    say(line)
                 return 2
         if not await s.ring.wait_first(8):
-            say("화면 프레임을 받지 못했습니다. 화면 기록 권한을 확인해 주세요.")
+            say("화면 프레임을 받지 못했습니다.")
+            err = getattr(capturer, "last_error", None)
+            stats = getattr(capturer, "stats", None)
+            say(f"   캡처 오류: {err or '(오류 메시지 없음)'}")
+            if stats:
+                say(f"   캡처 통계: {stats}")
+            for line in SCREEN_HELP:
+                say(line)
             return 2
 
         # ---- kill switch (Esc twice)
@@ -308,12 +445,26 @@ async def run_live(args, cfg, *, say=None, capture_factory=None, source=None, mi
         say(f"   모델: {s.live.backend.name}")
         say(f"   모드: {describe_args(args)}")
         say(f"   마이크: {mic_label}")
+        say(f"   기록 파일: {log.path}" if log.path else "   (기록 파일을 만들지 못했습니다)")
         say(f"   {STOP_HELP}" + (f"  (자동 종료: {args.seconds:g}초 뒤)" if args.seconds else ""))
         say("   말씀해 보세요. 말이 끝나면 바로 반응합니다.")
 
         # ---- feed audio
         seq = 0
         last_heard = -1e9
+        lvl = {"peak": -96.0, "t": time.monotonic(), "log_t": time.monotonic(), "log_peak": -96.0, "bars": ""}
+
+        def track_level(pcm):
+            db = level_db(pcm)
+            lvl["peak"], lvl["log_peak"] = max(lvl["peak"], db), max(lvl["log_peak"], db)
+            t = time.monotonic()
+            if t - lvl["t"] >= 1.0:
+                lvl["bars"] = (lvl["bars"] + level_bar(lvl["peak"]))[-12:]
+                meter(f"🎤 마이크 소리: {lvl['bars']} {lvl['peak']:.0f} dBFS")
+                lvl["t"], lvl["peak"] = t, -96.0
+            if t - lvl["log_t"] >= 5.0:
+                log.write(f"마이크 레벨(5초 최대): {lvl['log_peak']:.0f} dBFS")
+                lvl["log_t"], lvl["log_peak"] = t, -96.0
 
         async def feed():
             nonlocal seq, last_heard
@@ -321,6 +472,7 @@ async def run_live(args, cfg, *, say=None, capture_factory=None, source=None, mi
                 if len(pcm) % 2:
                     pcm = pcm[:-1]
                 now = s.clock.now()
+                track_level(pcm)
                 v = voiced(pcm)
                 s.tracker.feed(now, v)
                 if v and time.monotonic() - last_heard >= 3.0:
