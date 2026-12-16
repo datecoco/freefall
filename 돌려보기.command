@@ -104,6 +104,48 @@ ask_and_run() {
   run_cmd "$PY" -m freefall.cli "${args[@]}"
 }
 
+# 목소리로 시키기 (항상 연습 모드). 실제 모드로는 목소리를 쓰지 않습니다.
+voice_run() {
+  if [ "$HAVE_KEY" -ne 1 ]; then
+    echo
+    echo "목소리 모드는 Gemini 키가 필요합니다."
+    echo "프로그램을 다시 시작해 Gemini 키를 입력한 뒤 사용하세요."
+    return
+  fi
+  if ! "$PY" -c 'import sounddevice' >/dev/null 2>&1; then
+    echo
+    echo "마이크를 쓰려면 'sounddevice' 라는 부품이 필요한데 아직 없습니다."
+    echo "지금 설치해 봅니다. 잠시만 기다려 주세요..."
+    if ! "$PY" -m pip install 'sounddevice==0.5.6' || ! "$PY" -c 'import sounddevice' >/dev/null 2>&1; then
+      echo
+      echo "설치에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요."
+      echo "지금은 메뉴로 돌아갑니다."
+      return
+    fi
+    echo "설치했습니다."
+  fi
+  echo
+  echo "【목소리로 시키기 - 연습 모드】"
+  echo " - 마이크에 대고 \"다운로드 폴더 열어줘\" 처럼 말하면 됩니다."
+  echo " - 연습 모드라서 실제로 클릭하거나 입력하지 않습니다."
+  echo " - 멈추려면 Esc 를 1초 안에 두 번 누르거나, Ctrl+C 를 누르세요."
+  echo
+  trap ':' INT
+  "$PY" -m freefall.cli run --voice --provider gemini:gemini-3.1-flash-lite --decider gemini:gemini-3.1-flash-lite --dry-run
+  local rc=$?
+  trap on_int INT
+  echo
+  echo "(종료 코드: $rc) 메뉴로 돌아갑니다."
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then
+    echo
+    echo "※ 마이크 문제일 수 있습니다. 이렇게 확인해 보세요:"
+    echo "   1) 맥의 '시스템 설정' > '개인정보 보호 및 보안' > '마이크' 를 엽니다."
+    echo "   2) 목록에서 '터미널' 을 켭니다. (다른 터미널 앱을 쓰면 그 앱을 켭니다)"
+    echo "   3) 터미널을 완전히 종료했다가 다시 열고 한 번 더 시도합니다."
+    echo "   마이크가 연결되어 있고 다른 앱이 쓰고 있지 않은지도 확인해 주세요."
+  fi
+}
+
 while true; do
   echo
   echo "------------------------------"
@@ -112,6 +154,7 @@ while true; do
   echo " 3) 키 없이 데모 연습"
   echo " 4) 실제 모드로 시켜보기 (--live)  ⚠ 진짜로 클릭/입력합니다"
   echo " 5) 끝내기"
+  echo " 6) 목소리로 시키기 (연습 모드, 실제로 클릭하지 않음)"
   echo "------------------------------"
   printf "번호를 고르세요 [2]: "
   IFS= read -r choice || { echo; echo "입력이 끝나 종료합니다."; exit 0; }
@@ -146,6 +189,7 @@ while true; do
       fi
       ;;
     5|q|Q) echo "안녕히 가세요."; exit 0 ;;
-    *) echo "1~5 중에서 골라 주세요." ;;
+    6) voice_run ;;
+    *) echo "1~6 중에서 골라 주세요." ;;
   esac
 done
