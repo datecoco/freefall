@@ -130,8 +130,44 @@ voice_run() {
   echo " - 연습 모드라서 실제로 클릭하거나 입력하지 않습니다."
   echo " - 멈추려면 Esc 를 1초 안에 두 번 누르거나, Ctrl+C 를 누르세요."
   echo
+  # 입력 장치 확인 (시스템 설정은 바꾸지 않습니다)
+  local info
+  info="$("$PY" - <<'PYEOF' 2>/dev/null
+import sounddevice as sd
+d = sd.query_devices()
+try:
+    i = int(sd.default.device[0])
+except Exception:
+    i = -1
+print("DEFAULT\t" + (d[i]["name"] if 0 <= i < len(d) else ""))
+for n, x in enumerate(d):
+    if x.get("max_input_channels", 0) > 0:
+        print("%d\t%s" % (n, x["name"]))
+PYEOF
+)"
+  local dflt
+  dflt="$(printf '%s\n' "$info" | sed -n 's/^DEFAULT\t//p')"
+  echo "지금 기본 마이크: ${dflt:-알 수 없음}"
+  case "$dflt" in
+    *[Hh][Ee][Aa][Dd][Ss][Ee][Tt]*|*[Bb]luetooth*|*WH-*|*WF-*|*AirPods*|*Buds*|*Headphone*|*헤드셋*)
+      echo "※ 헤드셋 마이크가 소리를 못 받을 수 있어요. 말해도 반응이 없으면"
+      echo "  아래 목록에서 'MacBook' 내장 마이크 번호를 골라 보세요."
+      ;;
+  esac
+  echo
+  echo "사용할 수 있는 마이크:"
+  printf '%s\n' "$info" | grep -v '^DEFAULT' | awk -F'\t' '{printf "  %s) %s\n", $1, $2}'
+  echo
+  local mic_choice
+  read -r -p "마이크 번호를 입력하세요 (그냥 Enter 면 기본 마이크): " mic_choice
+  local mic_args=()
+  case "$mic_choice" in
+    ""|*[!0-9]*) [ -n "$mic_choice" ] && echo "숫자가 아니라서 기본 마이크를 씁니다." ;;
+    *) mic_args=(--mic-device "$mic_choice") ;;
+  esac
+  echo
   trap ':' INT
-  "$PY" -m freefall.cli run --voice --provider gemini:gemini-3.1-flash-lite --decider gemini:gemini-3.1-flash-lite --dry-run
+  "$PY" -m freefall.cli run --voice ${mic_args[@]+"${mic_args[@]}"} --provider gemini:gemini-3.1-flash-lite --decider gemini:gemini-3.1-flash-lite --dry-run
   local rc=$?
   trap on_int INT
   echo

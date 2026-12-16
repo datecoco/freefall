@@ -50,6 +50,7 @@ class VoicePipeline:
     events: list[VoiceEvent] = field(default_factory=list)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    on_speech_start: Callable[[], None] | None = None
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -107,6 +108,8 @@ class VoicePipeline:
                 if ev.kind == "start":
                     last_partial = time.monotonic()
                     self._fired = False
+                    if self.on_speech_start:
+                        self.on_speech_start()
                 elif ev.kind == "speech":
                     if time.monotonic() - last_partial >= self.partial_every_s and (pending is None or pending.done()):
                         last_partial = time.monotonic()

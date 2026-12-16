@@ -450,6 +450,20 @@ async def _run_async(args, cfg: Config) -> int:
     return 0 if result.status in ok else 1
 
 
+async def _watched_mic(args, out):
+    """Microphone chunks; prints the device in use and warns if input stays silent."""
+    from .audio.sources import SilenceWatch, mic_chunks, open_mic_info, silence_warning
+
+    spec = getattr(args, "mic_device", None) or os.environ.get("FREEFALL_MIC_DEVICE")
+    devices, idx, name, is_default, dflt = open_mic_info(spec)
+    out(f"mic device: {name}" + (" (기본 입력)" if is_default else ""))
+    watch = SilenceWatch()
+    async for pcm, rate in mic_chunks(device=idx):
+        if watch.feed(pcm, rate):
+            out(silence_warning(name, devices, dflt))
+        yield pcm, rate
+
+
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
@@ -469,8 +483,26 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         brain.add_utterance(text)
 
     pipe = VoicePipeline(stt, decider, partial_every_s=cfg.partial_every_s, on_intent=on_intent, on_final=on_final)
-    source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
+    last_heard = [-1e9]
+
+    def on_speech_start() -> None:
+        now = time.monotonic()
+        if now - last_heard[0] >= 3.0:  # do not spam
+            out("🎙 소리를 들었어요, 알아듣는 중...")
+        last_heard[0] = now
+
+    pipe.on_speech_start = on_speech_start
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
+    if args.voice_file:
+        source = wav_chunks(args.voice_file, realtime=True)
+    else:
+        try:  # fail early with a readable message (bad --mic-device)
+            from .audio.sources import open_mic_info
+            open_mic_info(getattr(args, "mic_device", None) or os.environ.get("FREEFALL_MIC_DEVICE"))
+        except ValueError as exc:
+            out(f"mic device: {exc}")
+            return None
+        source = _watched_mic(args, out)
 
     async def run_pipe():
         await pipe.run(source)
@@ -599,6 +631,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev")
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
+    r.add_argument("--mic-device", help="microphone: device number or part of its name "
+                   "(default: system default; env FREEFALL_MIC_DEVICE)")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe")
     mode = r.add_mutually_exclusive_group()
