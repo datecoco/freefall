@@ -12,7 +12,7 @@ from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
-from .. import auth
+from .. import auth, unixsock
 
 from .dispatch import DryRunOnly
 from .session import Session
@@ -138,5 +138,5 @@ async def serve(host, port, cfg):
     ) as listener:
         bound = listener.sockets[0].getsockname()[1]
         with auth.issued("brain", bound, hub.token):
-            async with await asyncio.start_unix_server(hub.control, socket_path(bound)):
+            async with await unixsock.start_server(hub.control, socket_path(bound)):
                 await stop.wait()

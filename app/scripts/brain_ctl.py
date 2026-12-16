@@ -37,13 +37,27 @@ def read_token(port):
     return p.read_text().strip()
 
 
+def connect(s, path):
+    """AF_UNIX connect that survives paths longer than sun_path (relative connect after a brief chdir)."""
+    path = os.fspath(path)
+    if len(os.fsencode(path)) < 100:
+        return s.connect(path)
+    saved = os.open(".", os.O_RDONLY)
+    try:
+        os.chdir(os.path.dirname(os.path.abspath(path)))
+        s.connect(os.path.basename(path))
+    finally:
+        os.fchdir(saved)
+        os.close(saved)
+
+
 def call(op, **args):
     port = int(os.getenv("FREEFALL_PORT", "8765"))
     path = Path.home() / ".freefall" / f"control-{port}.sock"
     token = read_token(port)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(float(os.getenv("FREEFALL_CTL_TIMEOUT", "120")))
-        s.connect(str(path))
+        connect(s, path)
         s.sendall(json.dumps({"op": op, "token": token, **args}).encode() + b"\n")
         buf = b""
         while not buf.endswith(b"\n"):

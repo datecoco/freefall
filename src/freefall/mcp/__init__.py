@@ -13,7 +13,7 @@ from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
 
-from .. import auth
+from .. import auth, unixsock
 from ..config import load_config
 from ..server import Session, socket_path
 
@@ -65,7 +65,7 @@ class Bridge:
         try:
             if token is None:
                 raise FileNotFoundError
-            reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
+            reader, writer = await unixsock.open_connection(path, limit=16 << 20)
         except (FileNotFoundError, ConnectionRefusedError):
             pass
         else:

@@ -11,7 +11,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
-from freefall import auth, server
+from freefall import auth, server, unixsock
 from freefall.config import Config
 
 
@@ -89,7 +89,7 @@ def test_origin_check_still_applies_with_a_valid_token(tmp_path, monkeypatch):
 
 def test_control_socket_needs_the_token(tmp_path, monkeypatch):
     async def ask(payload):
-        reader, writer = await asyncio.open_unix_connection(str(tmp_path / "c.sock"))
+        reader, writer = await unixsock.open_connection(tmp_path / "c.sock")
         writer.write(json.dumps(payload).encode() + b"\n")
         await writer.drain()
         out = json.loads(await reader.readline())
@@ -207,8 +207,33 @@ def test_mcp_bridge_sends_the_token_to_the_control_socket(tmp_path, monkeypatch)
             await writer.drain()
             writer.close()
 
-        async with await asyncio.start_unix_server(handle, str(tmp_path / "c.sock")):
+        async with await unixsock.start_server(handle, tmp_path / "c.sock"):
             return await Bridge().call("tasks")
 
     assert asyncio.run(main()) == 7
     assert got == [{"op": "tasks", "token": "tok123"}]
+
+
+def test_unix_socket_helpers_handle_paths_longer_than_sun_path(tmp_path):
+    deep = tmp_path / ("d" * 60) / ("e" * 60)
+    deep.mkdir(parents=True)
+    path = deep / "control.sock"
+    assert len(str(path)) > 120
+    cwd = os.getcwd()
+
+    async def main():
+        async def handle(reader, writer):
+            writer.write(await reader.readline())
+            await writer.drain()
+            writer.close()
+
+        async with await unixsock.start_server(handle, path):
+            reader, writer = await unixsock.open_connection(path)
+            writer.write(b"ping\n")
+            await writer.drain()
+            reply = await reader.readline()
+            writer.close()
+            return reply
+
+    assert asyncio.run(main()) == b"ping\n"
+    assert os.getcwd() == cwd
