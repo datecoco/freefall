@@ -18,7 +18,14 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public init(url: URL) { self.url = url }
 
     public func connect() {
-        let t = session.webSocketTask(with: url)
+        // The brain makes a fresh token on every start, so read it on every
+        // connect. No token file means no brain of ours is running there; the
+        // attempt then fails with 401 and the UI says so.
+        var request = URLRequest(url: url)
+        if let token = BrainToken.read(port: url.port ?? 8765) {
+            request.setValue(BrainToken.header(token), forHTTPHeaderField: "Authorization")
+        }
+        let t = session.webSocketTask(with: request)
         t.maximumMessageSize = 16 << 20
         task = t
         t.resume()
@@ -50,7 +57,11 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             switch result {
             case .failure(let e):
-                self.closed(e.localizedDescription)
+                if (self.task?.response as? HTTPURLResponse)?.statusCode == 401 {
+                    self.closed("the brain refused the access token (401). Restart the brain, or quit any other Freefall brain on this port.")
+                } else {
+                    self.closed(e.localizedDescription)
+                }
             case .success(let msg):
                 if case .string(let s) = msg, let env = try? Envelope.decode(s) {
                     DispatchQueue.main.async { self.onEvent?(env) }

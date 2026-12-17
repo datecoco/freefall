@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var labelObserver: Any?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        StandardMenu.install()  // Cmd+V/C/X/A/Z in text fields; see EditMenu.swift
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = StatusIcon.image(running: false)
         item.button?.target = self
@@ -97,7 +98,7 @@ enum AppWindows {
             view = AnyView(PopoverView(state: state).background(.regularMaterial))
         }
         let host = NSHostingController(rootView: view)
-        let w = NSWindow(contentViewController: host)
+        let w = ShortcutWindow(contentViewController: host)
         w.styleMask = style
         w.title = title
         if name == "onboarding" {

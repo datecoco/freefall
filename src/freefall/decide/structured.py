@@ -77,6 +77,32 @@ For choice add choice (exact option) and probabilities (object mapping every opt
 to a number from 0 to 1). For score add score (number from 0 to levels minus 1)."""
 
 
+def request_payload(questions, text, state):
+    """The JSON the model receives next to _PROMPT (shared by every JSON-answer backend)."""
+    return {
+        "text": text,
+        "state": state,
+        "questions": [
+            {
+                "name": q.name,
+                "type": q.kind,
+                "instructions": q.instructions,
+                "options": q.options,
+                "levels": (q.levels or 5) if q.kind == "score" else None,
+            }
+            for q in questions
+        ],
+    }
+
+
+def parse_json_answers(raw):
+    """Rows from a model's JSON reply (tolerates a ```json fence)."""
+    raw = raw.strip()
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw[3:-3].removeprefix("json").strip()
+    return json.loads(raw)["answers"]
+
+
 class StructuredDecider:
     def __init__(self, provider: Provider):
         self.provider = provider
@@ -89,20 +115,7 @@ class StructuredDecider:
             return []
         validate(questions)
         start = perf_counter()
-        payload = {
-            "text": text,
-            "state": state,
-            "questions": [
-                {
-                    "name": q.name,
-                    "type": q.kind,
-                    "instructions": q.instructions,
-                    "options": q.options,
-                    "levels": (q.levels or 5) if q.kind == "score" else None,
-                }
-                for q in questions
-            ],
-        }
+        payload = request_payload(questions, text, state)
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
         chunks = [
             chunk
@@ -110,10 +123,7 @@ class StructuredDecider:
                 messages, images=images, max_tokens=max(800, 128 * len(questions))
             )
         ]
-        raw = "".join(chunks).strip()
-        if raw.startswith("```") and raw.endswith("```"):
-            raw = raw[3:-3].removeprefix("json").strip()
-        return answers(questions, json.loads(raw)["answers"], self.name, start)
+        return answers(questions, parse_json_answers("".join(chunks)), self.name, start)
 
 
 def create(spec_rest, config):

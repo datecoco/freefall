@@ -178,8 +178,16 @@ class Bench:
 
         from .server import Hub
 
-        self.hub = Hub(self.cfg)
-        self.server = await serve(self.hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None])
+        from . import auth
+
+        # Same protocol as `freefall serve`: a fresh token in a 0600 file; the
+        # client subprocess is pointed at it with FREEFALL_TOKEN_FILE.
+        self.token_file = Path(tempfile.mkdtemp(prefix="freefall-bench-")) / "brain.token"
+        os.chmod(self.token_file.parent, 0o700)
+        auth.write_token(self.token_file, auth.new_token())
+        self.hub = Hub(self.cfg, auth.read_token(self.token_file))
+        self.server = await serve(self.hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None],
+                                  process_request=self.hub.process_request)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def fixture_up(self) -> None:
@@ -199,6 +207,7 @@ class Bench:
             str(self.freefall), "connect", "--brain", f"ws://127.0.0.1:{self.port}", "--mode", "background",
             "--target-app", "FixtureApp", "--confirm", "yes", "--fps", "4",
             stdout=fh, stderr=subprocess.STDOUT,
+            env={**os.environ, "FREEFALL_TOKEN_FILE": str(self.token_file)},
         )
         for _ in range(100):
             await asyncio.sleep(0.1)
@@ -483,6 +492,8 @@ async def bench_live(args, cfg: Config) -> int:
     finally:
         subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
         bench.server.close()
+        if getattr(bench, "token_file", None):
+            shutil.rmtree(bench.token_file.parent, ignore_errors=True)  # the token dies with the run
     print()
     print(table(results))
     out = out_dir / "results.json"

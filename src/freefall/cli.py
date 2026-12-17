@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .config import Config, load_config, split_spec
+from .config import Config, apply_gemini_fallback, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -42,7 +42,12 @@ def _config_from_args(args) -> Config:
     cfg = load_config(getattr(args, "config", None), overrides)
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
+    if getattr(args, "include_app", None):
+        cfg.include_apps = list(cfg.include_apps) + list(args.include_app)
+    if getattr(args, "no_default_excludes", False):
+        cfg.default_excludes = False
     _apply_key_envs(cfg, getattr(args, "key_env", None))
+    apply_gemini_fallback(cfg)  # again: --key-env may have named the Gemini key
     return cfg
 
 
@@ -185,7 +190,9 @@ def doctor_notes(cfg: Config) -> list[str]:
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
-                     "That works; set OPENAI_API_KEY for a smarter one.")
+                     "That works; set GEMINI_API_KEY (or OPENAI_API_KEY) for a smarter one.")
+    for d in cfg.gemini_defaults:
+        notes.append(f"Gemini-only default: {d}.")
     return notes
 
 
@@ -222,6 +229,36 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def gemini_report(cfg: Config) -> list[str]:
+    """Which roles a Gemini key alone covers, for `doctor`."""
+    src = cfg.api_key_source("gemini")
+    if not src:
+        return ["no Gemini key: set GEMINI_API_KEY (or GOOGLE_API_KEY) to run on Gemini alone; see docs/gemini-only.md"]
+    others = [v for v in ("openai", "anthropic", "openrouter") if cfg.api_key(v)]
+    head = (f"GEMINI_API_KEY found in ${src}; " + ("it is the only model key, so Gemini is the default"
+            if not others else f"other keys present too ({', '.join(others)}), defaults unchanged where those apply"))
+    rows = [head]
+    for role, spec, vendors in (("planner", cfg.provider, ("gemini", "google")),
+                                ("decider (danger + completion)", cfg.decider, ("gemini", "google")),
+                                ("speech-to-text", cfg.stt, ("gemini", "google")),
+                                ("live voice", cfg.live_provider, ("gemini-live",))):
+        vendor, _ = split_spec(spec)
+        on_gemini = vendor in vendors or (vendor == "structured" and split_spec(split_spec(spec)[1])[0] in vendors)
+        ready = "ok" if _vendor_has_key(cfg, spec) else "MISSING KEY"
+        rows.append(f"  {role:<30} {spec:<42} {'Gemini' if on_gemini else 'other vendor'}, {ready}")
+    return rows
+
+
+def exclusion_summary(cfg: Config) -> str:
+    from . import excludes
+
+    apps = cfg.excluded_apps()
+    shown = ", ".join(apps[:6]) + (f", ... (+{len(apps) - 6} more)" if len(apps) > 6 else "")
+    state = "on" if cfg.default_excludes else "OFF (--no-default-excludes)"
+    return (f"Capture exclusions (password managers, wallets, banking): defaults {state}, {len(apps)} entries\n"
+            f"  {shown or 'none'}\n  edit: {excludes.file_path()}   per run: --exclude-app / --include-app")
+
+
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
@@ -249,6 +286,10 @@ def cmd_doctor(args) -> int:
     local = asyncio.run(_local_servers(cfg))
     for vendor, status in local:
         print(f"  {vendor:<18} {status}")
+    print("\nGemini-only check:")
+    for row in gemini_report(cfg):
+        print(f"  {row}" if not row.startswith("  ") else row)
+    print("\n" + exclusion_summary(cfg))
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
     brain_up = _port_open("127.0.0.1", 8765)
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else
@@ -312,7 +353,7 @@ async def _run_async(args, cfg: Config) -> int:
 
     try:
         display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend = make_backend(args.capture_backend, cfg.excluded_apps())
     except Exception as exc:
         out(f"capture unavailable: {exc}")
         tele.close()
@@ -409,6 +450,20 @@ async def _run_async(args, cfg: Config) -> int:
     return 0 if result.status in ok else 1
 
 
+async def _watched_mic(args, out):
+    """Microphone chunks; prints the device in use and warns if input stays silent."""
+    from .audio.sources import SilenceWatch, mic_chunks, open_mic_info, silence_warning
+
+    spec = getattr(args, "mic_device", None) or os.environ.get("FREEFALL_MIC_DEVICE")
+    devices, idx, name, is_default, dflt = open_mic_info(spec)
+    out(f"mic device: {name}" + (" (기본 입력)" if is_default else ""))
+    watch = SilenceWatch()
+    async for pcm, rate in mic_chunks(device=idx):
+        if watch.feed(pcm, rate):
+            out(silence_warning(name, devices, dflt))
+        yield pcm, rate
+
+
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
@@ -428,8 +483,26 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         brain.add_utterance(text)
 
     pipe = VoicePipeline(stt, decider, partial_every_s=cfg.partial_every_s, on_intent=on_intent, on_final=on_final)
-    source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
+    last_heard = [-1e9]
+
+    def on_speech_start() -> None:
+        now = time.monotonic()
+        if now - last_heard[0] >= 3.0:  # do not spam
+            out("🎙 소리를 들었어요, 알아듣는 중...")
+        last_heard[0] = now
+
+    pipe.on_speech_start = on_speech_start
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
+    if args.voice_file:
+        source = wav_chunks(args.voice_file, realtime=True)
+    else:
+        try:  # fail early with a readable message (bad --mic-device)
+            from .audio.sources import open_mic_info
+            open_mic_info(getattr(args, "mic_device", None) or os.environ.get("FREEFALL_MIC_DEVICE"))
+        except ValueError as exc:
+            out(f"mic device: {exc}")
+            return None
+        source = _watched_mic(args, out)
 
     async def run_pipe():
         await pipe.run(source)
@@ -461,6 +534,44 @@ def cmd_run(args) -> int:
 
 
 # ---------------------------------------------------------------------- replay
+def cmd_live(args) -> int:
+    """`freefall live`: realtime voice session without the menu-bar app (see live_cli.py)."""
+    from .live import LIVE_VENDORS
+
+    cfg = _config_from_args(args)
+    if args.grounder is not None:
+        cfg.grounder = args.grounder
+    spec = args.live_provider or cfg.live_provider
+    vendor = split_spec(spec)[0]
+    if vendor not in LIVE_VENDORS:
+        print(f"알 수 없는 실시간 모델입니다: {spec}")
+        return 2
+    if args.live and vendor == "fake":
+        print(f"실제 모드(--live)는 {spec} 로 쓸 수 없습니다. 이 모델은 화면을 보지 않는 시험용입니다.")
+        return 2
+    if not _vendor_has_key(cfg, spec):
+        print(f"{spec} 에 필요한 API 키가 없습니다. (키 값은 표시하지 않습니다) 키를 환경변수로 넣고 다시 실행하세요.")
+        return 2
+    if not _vendor_has_key(cfg, cfg.decider):
+        print(f"안전 검사 모델 {cfg.decider} 의 키가 없어 오프라인 'local' 검사기를 씁니다.")
+        cfg.decider = "local"
+    if cfg.grounder and not _vendor_has_key(cfg, cfg.grounder):
+        print("화면 위치 찾기 모델의 키가 없어 접근성(AX) 정보만 씁니다.")
+        cfg.grounder = ""
+    if args.live and not args.yes_live:
+        print("⚠ 실제 모드입니다: 마우스와 키보드를 진짜로 조작합니다. Esc 를 두 번 누르면 멈춥니다.")
+        if input("계속하려면 '실제' 라고 입력하세요: ").strip() != "실제":
+            print("취소했습니다.")
+            return 2
+    from .live_cli import run_live
+
+    try:
+        return asyncio.run(run_live(args, cfg))
+    except KeyboardInterrupt:
+        print("\n멈췄습니다 (Ctrl+C). 눌려 있던 키는 모두 뗐습니다.")
+        return 130
+
+
 def cmd_replay(args) -> int:
     from .brain import timing_table
     from .clock import ActionTiming
@@ -513,7 +624,7 @@ def cmd_bench(args) -> int:
 
     cfg = _config_from_args(args)
     display = pick_display(cfg.display)
-    backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+    backend = make_backend(args.capture_backend, cfg.excluded_apps())
     grabs, encs, sizes = [], [], []
     for _ in range(args.n):
         t0 = time.perf_counter()
@@ -544,7 +655,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--key-env", action="append", metavar="VENDOR=ENV",
                         help="read VENDOR's key from env var ENV (e.g. anthropic=MY_CLAUDE_KEY)")
         sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
-        sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture")
+        sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID_OR_NAME",
+                        help="also hide this app from capture (repeatable; globs like com.foo.* work)")
+        sp.add_argument("--include-app", action="append", metavar="BUNDLE_ID_OR_NAME",
+                        help="stop hiding this app (removes it from the default exclusion list for this run)")
+        sp.add_argument("--no-default-excludes", action="store_true",
+                        help="do not hide password managers, wallets and banking apps by default")
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
     r = sub.add_parser("run", help="run the agent loop")
@@ -553,6 +669,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev")
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
+    r.add_argument("--mic-device", help="microphone: device number or part of its name "
+                   "(default: system default; env FREEFALL_MIC_DEVICE)")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe")
     mode = r.add_mutually_exclusive_group()
@@ -565,6 +683,24 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-tap", action="store_true", help="do not install the listen-only input tap")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
+
+    lv = sub.add_parser("live", help="실시간 음성 모드 (Gemini Live), 앱 없이 터미널에서")
+    common(lv)
+    lv.add_argument("--live-provider", help="vendor:model (default gemini-live:gemini-4-live)")
+    lv.add_argument("--decider", help="안전 검사 모델 (default from config)")
+    lv.add_argument("--grounder", help="화면 위치 찾기 모델, '' = AX 만")
+    lv.add_argument("--mic-device", help="microphone: device number or part of its name "
+                    "(default: system default; env FREEFALL_MIC_DEVICE)")
+    lv.add_argument("--wav", help="마이크 대신 16-bit WAV 파일을 실시간 속도로 흘려 넣기 (시험용)")
+    lv.add_argument("--wav-tail", type=float, default=8.0, help="WAV 가 끝난 뒤 답을 기다리는 초 (default 8)")
+    lv.add_argument("--seconds", type=float, help="이 시간(초)이 지나면 자동 종료 (시험용)")
+    lmode = lv.add_mutually_exclusive_group()
+    lmode.add_argument("--dry-run", action="store_true", default=True, help="아무것도 주입하지 않음 (default)")
+    lmode.add_argument("--live", action="store_true", help="실제로 클릭/입력")
+    lv.add_argument("--yes-live", action="store_true", help="--live 확인 질문 건너뛰기 (런처가 이미 확인함)")
+    lv.add_argument("--fps", type=float)
+    lv.add_argument("--no-tap", action="store_true", help="Esc 두 번 감지(입력 탭)를 켜지 않음 (dry-run 만)")
+    lv.set_defaults(func=cmd_live)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)
@@ -613,7 +749,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
-    notes = []
+    notes = [f"Gemini-only default: {d}" for d in cfg.gemini_defaults]
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"

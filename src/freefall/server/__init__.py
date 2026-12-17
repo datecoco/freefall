@@ -3,11 +3,16 @@
 import asyncio
 import json
 import os
+import signal
 import struct
+from http import HTTPStatus
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Response
+
+from .. import auth, unixsock
 
 from .dispatch import DryRunOnly
 from .session import Session
@@ -23,11 +28,30 @@ def socket_path(port):
 
 
 class Hub:
-    def __init__(self, cfg):
+    """`token` is the per-run access token. None disables the check, which only
+    tests that talk over a private unix socket do; `serve` always sets one."""
+
+    def __init__(self, cfg, token=None):
         self.cfg = cfg
+        self.token = token
         self.sessions = set()
 
+    def authorized(self, headers):
+        return self.token is None or auth.valid(auth.bearer(headers.get("Authorization")), self.token)
+
+    def process_request(self, connection, request):
+        """Runs before the WebSocket handshake: 401 without the right token, so
+        an unauthenticated client never reaches the session code."""
+        if self.authorized(request.headers):
+            return None
+        response = connection.respond(HTTPStatus.UNAUTHORIZED, "Missing or wrong token\n")
+        response.headers["WWW-Authenticate"] = "Bearer"
+        return response
+
     async def websocket(self, ws):
+        if not self.authorized(ws.request.headers):  # defense in depth
+            await ws.close(1008, "unauthorized")
+            return
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
@@ -75,6 +99,11 @@ class Hub:
     async def control(self, reader, writer):
         try:
             req = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            if not isinstance(req, dict):
+                raise ValueError("bad request")
+            presented = req.pop("token", None)
+            if self.token is not None and not auth.valid(presented, self.token):
+                raise ValueError("unauthorized")
             if not self.sessions:
                 result = {"offline": True}
             elif len(self.sessions) > 1:
@@ -93,7 +122,21 @@ class Hub:
 
 
 async def serve(host, port, cfg):
-    hub = Hub(cfg)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None]):
-        async with await asyncio.start_unix_server(hub.control, socket_path(port)):
-            await asyncio.Future()
+    """Listen for app sessions. A fresh token is issued once the port is bound
+    (so a second brain on a busy port cannot clobber the first one's token
+    file) and its file is removed on exit, including on SIGTERM."""
+    hub = Hub(cfg, auth.new_token())
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    async with listen(
+        hub.websocket, host, port, max_size=8 << 20, origins=[None], process_request=hub.process_request
+    ) as listener:
+        bound = listener.sockets[0].getsockname()[1]
+        with auth.issued("brain", bound, hub.token):
+            async with await unixsock.start_server(hub.control, socket_path(bound)):
+                await stop.wait()

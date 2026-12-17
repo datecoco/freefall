@@ -201,12 +201,53 @@ struct SettingsView: View {
                 Toggle("Let the model see Freefall", isOn: $state.letModelSeeFreefall)
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
             }
+            excludedAppsSection
             Section(header: FormHeader("Permissions")) {
                 permissionRow("Screen Recording", CGPreflightScreenCaptureAccess(), "Privacy_ScreenCapture")
                 permissionRow("Accessibility", AXIsProcessTrusted(), "Privacy_Accessibility")
                 permissionRow("Microphone", MicStreamer.permission == .authorized, "Privacy_Microphone")
             }
         }
+    }
+
+    @State var excluded = ExcludedApps.load()
+    @State var newExclusion = ""
+
+    /// Apps that are never captured. Same file the brain reads
+    /// (~/Library/Application Support/Freefall/excluded_apps.json).
+    var excludedAppsSection: some View {
+        Section(header: FormHeader("Never captured")) {
+            Text("Password managers, wallets and banking apps are hidden from every frame. Entries are bundle ids or app names; * matches any text. Applies the next time capture starts.")
+                .font(T.callout).foregroundStyle(P.ink2)
+            ForEach(excluded, id: \.self) { entry in
+                HStack {
+                    Text(entry).font(T.mono)
+                    Spacer()
+                    Button {
+                        excluded.removeAll { $0 == entry }
+                        ExcludedApps.save(excluded)
+                    } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).help("Stop hiding \(entry)")
+                }
+            }
+            HStack {
+                TextField("Bundle id or app name", text: $newExclusion).font(T.mono).textFieldStyle(.roundedBorder)
+                    .onSubmit(addExclusion)
+                Button("Add", action: addExclusion).disabled(newExclusion.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            Button("Reset to defaults") {
+                excluded = ExcludedApps.defaults
+                ExcludedApps.save(excluded)
+            }
+        }
+    }
+
+    func addExclusion() {
+        let e = newExclusion.trimmingCharacters(in: .whitespaces)
+        guard !e.isEmpty, !excluded.contains(where: { $0.lowercased() == e.lowercased() }) else { newExclusion = ""; return }
+        excluded.append(e)
+        newExclusion = ""
+        ExcludedApps.save(excluded)
     }
 
     func permissionRow(_ name: String, _ ok: Bool, _ pane: String) -> some View {

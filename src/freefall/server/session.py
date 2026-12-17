@@ -65,6 +65,11 @@ class Session:
         self.guard_refresh = None
         self.guard_stopped = False
         self.telemetry = None  # also set by the bench for planner runs
+        # Local sessions only (`freefall live --live`): a real input backend and
+        # the shared kill switch. None = commands stay simulated (dry-run).
+        self.exec_backend = None
+        self.killswitch = None
+        self.printer = lambda _: None  # brain progress lines (local terminal sessions)
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
@@ -338,6 +343,10 @@ class Session:
         decision = get_decider(decider or cfg.decider, cfg)
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
+        if self.local and self.exec_backend is not None and self.mode != "dry-run":
+            sink.backend, sink.live = self.exec_backend, True
+            if self.killswitch is not None:
+                sink.killswitch = self.killswitch
         b = SessionBrain(
             provider=get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -346,7 +355,8 @@ class Session:
             clock=self.clock,
             tasks=self.tasks,
             gate=WireGate(self, decision),
-            printer=lambda _: None,
+            printer=self.printer,
+            killswitch=self.killswitch,
             pointer=self.pointer(),
             telemetry=self.telemetry,
             config=BrainConfig(
@@ -538,7 +548,7 @@ class Session:
             from ..capture.displays import pick_display
 
             self.capture = Capturer(
-                make_backend("auto", self.cfg.exclude_bundle_ids),
+                make_backend("auto", self.cfg.excluded_apps()),
                 pick_display(self.cfg.display),
                 self.clock,
                 self.ring,

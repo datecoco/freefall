@@ -204,6 +204,7 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
     from websockets.asyncio.server import serve as listen
     from websockets.exceptions import InvalidStatus, ConnectionClosedError
     from freefall import server
+    from freefall.auth import read_brain_token
 
     async def run():
         ready = asyncio.get_running_loop().create_future()
@@ -216,14 +217,17 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
 
         monkeypatch.setattr(server, "listen", capture_port)
         monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
+        monkeypatch.setenv("FREEFALL_STATE_DIR", directory + "/state")
         task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
         try:
-            uri = f"ws://127.0.0.1:{await asyncio.wait_for(ready, 5)}/v1/session"
+            port = await asyncio.wait_for(ready, 5)
+            uri = f"ws://127.0.0.1:{port}/v1/session"
+            auth = {"Authorization": "Bearer " + (await asyncio.to_thread(read_brain_token, port))}
             with pytest.raises(InvalidStatus) as error:
-                await connect(uri, origin="https://example.invalid", proxy=None)
+                await connect(uri, origin="https://example.invalid", additional_headers=auth, proxy=None)
             assert error.value.response.status_code == 403
             for bad in (b"{}", '{"type":"session.create","data":null}', "[" * 2000):
-                async with connect(uri, proxy=None) as ws:
+                async with connect(uri, additional_headers=auth, proxy=None) as ws:
                     await ws.send(bad)
                     with pytest.raises(ConnectionClosedError):
                         await ws.recv()

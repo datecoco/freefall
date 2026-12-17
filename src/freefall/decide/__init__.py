@@ -5,6 +5,7 @@ Specs:
   openai:gpt-6-luna              OpenAI Decisions API
   structured:<provider spec>     JSON answers from any provider, e.g.
                                  structured:openrouter:google/gemini-2.5-flash
+  gemini[:<model>]               Gemini alone (generativelanguage.googleapis.com), JSON mode
   jev[:<model>]                  TypeSafe Jev (optional)
 """
 from __future__ import annotations
@@ -26,6 +27,8 @@ DECIDERS: dict[str, str] = {
     "openai-decisions": "openai_decisions",
     "decisions": "openai_decisions",
     "structured": "structured",
+    "gemini": "gemini_decisions",
+    "google": "gemini_decisions",
     "jev": "jev",
     "typesafe": "jev",
 }
